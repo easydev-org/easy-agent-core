@@ -108,6 +108,7 @@ func (c *Core) handleAgents(w http.ResponseWriter, r *http.Request) {
 			SystemPrompt string `json:"system_prompt"`
 			Online       bool   `json:"online"`
 			ContextLimit int    `json:"context_limit"`
+			Language     string `json:"language"`
 		}
 		if err := decode(r, &req); err != nil || req.ID == "" {
 			writeJSON(w, 400, map[string]any{"error": "id is required"})
@@ -123,6 +124,13 @@ func (c *Core) handleAgents(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ContextLimit > 0 {
 			_ = c.db.SetContextLimit(ctx, req.ID, req.ContextLimit)
+			a, _ = c.db.GetAgent(ctx, req.ID)
+		}
+		if req.Language != "" {
+			if err := c.db.SetLanguage(ctx, req.ID, normalizeLang(req.Language)); err != nil {
+				writeJSON(w, 400, map[string]any{"error": err.Error()})
+				return
+			}
 			a, _ = c.db.GetAgent(ctx, req.ID)
 		}
 		writeJSON(w, 200, a)
@@ -164,6 +172,22 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
+		writeJSON(w, 200, a)
+	case "language":
+		// PATCH/POST /v1/agents/{id}/language {language: "zh"|"en"} — switch the
+		// agent's working language (also switches core-generated messages).
+		var req struct {
+			Language string `json:"language"`
+		}
+		if err := decode(r, &req); err != nil || req.Language == "" {
+			writeJSON(w, 400, map[string]any{"error": "language is required"})
+			return
+		}
+		if err := c.db.SetLanguage(ctx, id, normalizeLang(req.Language)); err != nil {
+			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		a, _ := c.db.GetAgent(ctx, id)
 		writeJSON(w, 200, a)
 	case "online", "offline":
 		online := action == "online"

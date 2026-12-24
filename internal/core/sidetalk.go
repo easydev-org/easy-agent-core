@@ -172,6 +172,7 @@ func (c *Core) runSidetalk(ctx context.Context, st store.Sidetalk, agent store.A
 		var text strings.Builder
 		var calls []llm.ToolCall
 		var stepErr error
+		finishReason := ""
 		for ev := range stream {
 			switch ev.Type {
 			case llm.EventTextDelta, llm.EventReasoningDelta:
@@ -180,6 +181,8 @@ func (c *Core) runSidetalk(ctx context.Context, st store.Sidetalk, agent store.A
 				if ev.ToolCall != nil {
 					calls = append(calls, *ev.ToolCall)
 				}
+			case llm.EventFinishStep:
+				finishReason = ev.FinishReason
 			case llm.EventError:
 				stepErr = ev.Err
 			}
@@ -187,6 +190,16 @@ func (c *Core) runSidetalk(ctx context.Context, st store.Sidetalk, agent store.A
 		if stepErr != nil {
 			finish("failed", "", stepErr.Error(), step, audit)
 			return
+		}
+		// finishReason "stop" means the model ended with plain text instead of
+		// calling report: record the step as rejected by the checker (report is
+		// mandatory in sidetalk) and feed back the localized reminder.
+		if strings.EqualFold(finishReason, "stop") && len(calls) == 0 {
+			noReportStreak++
+			audit = append(audit, map[string]any{"step": step + 1, "rejected": true, "finish_reason": "stop", "text": text.String()})
+			history = append(history, llm.Message{Role: llm.RoleAssistant, Content: text.String()})
+			history = append(history, llm.Message{Role: llm.RoleUser, Content: coreMsg(agent.Language, "stop.requires_report")})
+			continue
 		}
 		// Only report is allowed. Anything else (or plain text) is rejected by
 		// the sidetalk checker; the reminder is fed back and the model retries.

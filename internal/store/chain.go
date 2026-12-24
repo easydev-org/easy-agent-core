@@ -57,6 +57,25 @@ func (s *Store) ensureTipColumn(ctx context.Context) error {
 			}
 		}
 	}
+	// language column (working language: zh/en)
+	lrows, lerr := s.db.QueryContext(ctx, `PRAGMA table_info(agents)`)
+	if lerr == nil {
+		hasLang := false
+		for lrows.Next() {
+			var cid, notnull, pk int
+			var name, typ string
+			var dflt sql.NullString
+			if lrows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == "language" {
+				hasLang = true
+			}
+		}
+		lrows.Close()
+		if !hasLang {
+			if _, err := s.db.ExecContext(ctx, `ALTER TABLE agents ADD COLUMN language TEXT NOT NULL DEFAULT 'en'`); err != nil {
+				return err
+			}
+		}
+	}
 	// Backfill: agents without a tip point at their newest message.
 	_, _ = s.db.ExecContext(ctx, `UPDATE agents SET tip_id = COALESCE(
 		(SELECT id FROM agent_messages m WHERE m.agent_id = agents.id ORDER BY m.seq DESC LIMIT 1), '')

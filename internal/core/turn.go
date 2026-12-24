@@ -128,10 +128,12 @@ type checkResult struct {
 //  2. A report must be produced within reportWithin steps of the triggering
 //     user question; the last allowed step is restricted to report only.
 func checkStep(step, reportWithin int, calls []llm.ToolCall, text string) checkResult {
+	return checkStepLang(step, reportWithin, calls, text, "en")
+}
+
+func checkStepLang(step, reportWithin int, calls []llm.ToolCall, text, lang string) checkResult {
 	if len(calls) == 0 {
-		return checkResult{ok: false, message: "CHECKER: plain text without a tool call is not allowed. " +
-			"You must call a tool now: use report(content) to finish, ask(question) to ask the user, or resource(...) to act. " +
-			"Thinking is fine, but a tool call is required in every step."}
+		return checkResult{ok: false, message: coreMsg(lang, "checker.plain_text")}
 	}
 	for _, c := range calls {
 		if c.Name == "report" {
@@ -139,8 +141,7 @@ func checkStep(step, reportWithin int, calls []llm.ToolCall, text string) checkR
 		}
 	}
 	if reportWithin > 0 && step+1 >= reportWithin {
-		return checkResult{ok: false, message: fmt.Sprintf("CHECKER: you must produce the final report NOW (step %d of %d allowed). "+
-			"Call report(content, status) immediately; other tools are unavailable at this point.", step+1, reportWithin)}
+		return checkResult{ok: false, message: fmt.Sprintf(coreMsg(lang, "checker.report_now"), step+1, reportWithin)}
 	}
 	return checkResult{ok: true}
 }
@@ -202,6 +203,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		var text strings.Builder
 		var calls []llm.ToolCall
 		var stepErr error
+		finishReason := ""
 		for {
 			if budget, reason := compactThreshold(agent.ContextLimit, 0, DefaultForceCompactTokens); budget > 0 {
 				est := EstimateMessages(history) + EstimateTokens(req.System) + EstimateToolSchema(tools)
@@ -224,6 +226,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			text.Reset()
 			calls = nil
 			stepErr = nil
+			finishReason = ""
 			for ev := range stream {
 				switch ev.Type {
 				case llm.EventTextDelta, llm.EventReasoningDelta:
@@ -232,6 +235,8 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 					if ev.ToolCall != nil {
 						calls = append(calls, *ev.ToolCall)
 					}
+				case llm.EventFinishStep:
+					finishReason = ev.FinishReason
 				case llm.EventError:
 					stepErr = ev.Err
 				}
@@ -252,8 +257,19 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		if stepErr != nil {
 			return endError, stepErr
 		}
+		// finishReason "stop" means the model ended the step with plain text
+		// instead of calling a tool. Persist the step and send a localized
+		// system message to the agent's inbox telling it that stopping requires
+		// the report tool; end this turn so the message starts the next one.
+		if strings.EqualFold(finishReason, "stop") && len(calls) == 0 {
+			assistantBody, _ := json.Marshal(map[string]any{"text": text.String()})
+			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: assistantBody})
+			body, _ := json.Marshal(map[string]any{"text": coreMsg(agent.Language, "stop.requires_report"), "i18n_key": "stop.requires_report", "lang": normalizeLang(agent.Language), "system": true})
+			_ = c.q.Publish(ctx, mq.Message{AgentID: agent.ID, Source: "system", Kind: "system", Body: body})
+			return endMax, nil
+		}
 		// Checkers (agent-side):
-		chk := checkStep(step, reportWithin, calls, text.String())
+		chk := checkStepLang(step, reportWithin, calls, text.String(), agent.Language)
 		if !chk.ok {
 			assistantBody, _ := json.Marshal(map[string]any{"text": text.String()})
 			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: assistantBody})
@@ -261,7 +277,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			history = append(history, llm.Message{Role: llm.RoleUser, Content: chk.message})
 			if step+1 >= reportWithin {
 				// Out of budget: synthesize a report so the turn cannot end without one.
-				return c.forceReport(ctx, agent.ID, "checker: step budget exhausted without calling report")
+				return c.forceReport(ctx, agent.ID, coreMsg(agent.Language, "forced_report.reason"))
 			}
 			continue
 		}
@@ -297,7 +313,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		}
 		history = append(history, toolResults...)
 	}
-	return c.forceReport(ctx, agent.ID, "checker: step budget exhausted without calling report")
+	return c.forceReport(ctx, agent.ID, coreMsg(agent.Language, "forced_report.reason"))
 }
 
 func onlyReport(tools []llm.ToolDef) []llm.ToolDef {
@@ -332,6 +348,11 @@ func systemPrompt(agent store.Agent, reportWithin int) string {
 		"Use image_read(file_code) to attach an image from the file service to the conversation.\n"+
 		"Use ask(question) to ask the user something when you need information; the answer arrives as a new message.\n"+
 		"Use report(content, status) to deliver the final answer. report is the ONLY way to finish: plain text without a tool call is rejected, and you must report within %d steps of the current question. Only report puts you into idle.\n", reportWithin)
+	if normalizeLang(agent.Language) == "zh" {
+		p += "\n无论用户使用什么语言，你都必须始终用中文回复，并用中文进行思考。\n"
+	} else {
+		p += "\nRegardless of the language the user writes in, you must always reply and reason in English.\n"
+	}
 	if agent.SystemPrompt != "" {
 		p += "\n" + agent.SystemPrompt
 	}

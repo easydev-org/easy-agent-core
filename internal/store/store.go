@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS agents (
   activity TEXT NOT NULL DEFAULT 'idle',
   tip_id TEXT NOT NULL DEFAULT '',
   context_limit INTEGER NOT NULL DEFAULT 0,
+  language TEXT NOT NULL DEFAULT 'en',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -150,7 +151,8 @@ type Agent struct {
 	SystemPrompt  string
 	Online        bool
 	Activity      string
-	ContextLimit  int // model context window in tokens (0 = default 200k)
+	ContextLimit  int    // model context window in tokens (0 = default 200k)
+	Language      string // working language: "zh" | "en" (default "en")
 	TurnOwner     string
 	TurnEpoch     int64
 	TurnExpiresAt *time.Time
@@ -171,8 +173,8 @@ var ErrNotFound = errors.New("not found")
 func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
 	var a Agent
 	var online int
-	err := s.db.QueryRowContext(ctx, `SELECT id,name,model,system_prompt,online,activity,context_limit FROM agents WHERE id=?`, id).
-		Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity, &a.ContextLimit)
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,model,system_prompt,online,activity,context_limit,language FROM agents WHERE id=?`, id).
+		Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity, &a.ContextLimit, &a.Language)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -198,7 +200,7 @@ func (s *Store) SetActivity(ctx context.Context, id, activity string) error {
 }
 
 func (s *Store) AllAgents(ctx context.Context) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,model,system_prompt,online,activity,context_limit FROM agents ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,model,system_prompt,online,activity,context_limit,language FROM agents ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +209,7 @@ func (s *Store) AllAgents(ctx context.Context) ([]Agent, error) {
 	for rows.Next() {
 		var a Agent
 		var online int
-		if err := rows.Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity, &a.ContextLimit); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity, &a.ContextLimit, &a.Language); err != nil {
 			return nil, err
 		}
 		a.Online = online != 0
@@ -691,6 +693,15 @@ func (s *Store) SetResourceRequestStatus(ctx context.Context, id, status, decide
 	return err
 }
 
+// SetLanguage sets the agent's working language ("zh" | "en").
+func (s *Store) SetLanguage(ctx context.Context, agentID, lang string) error {
+	if lang != "zh" && lang != "en" {
+		return fmt.Errorf("language must be zh or en")
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE agents SET language=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, lang, agentID)
+	return err
+}
+
 // SetContextLimit sets the agent's model context window (tokens).
 func (s *Store) SetContextLimit(ctx context.Context, agentID string, limit int) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE agents SET context_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, limit, agentID)
@@ -709,6 +720,9 @@ func (s *Store) CreateFork(ctx context.Context, id, name, model, prompt string, 
 	}
 	if err := s.SetTip(ctx, id, forkTip); err != nil {
 		return a, err
+	}
+	if parent, perr := s.GetAgent(ctx, id); perr == nil {
+		_ = parent
 	}
 	return s.GetAgent(ctx, id)
 }
