@@ -28,6 +28,8 @@ func (c *Core) Handler() http.Handler {
 	mux.HandleFunc("/v1/resource-requests", c.handleResourceRequests)
 	mux.HandleFunc("/v1/resource-requests/", c.handleResourceRequests)
 	mux.HandleFunc("/v1/invocations/", c.handleInvocation)
+	mux.HandleFunc("/v1/watchers", c.handleWatchers)
+	mux.HandleFunc("/v1/watchers/", c.handleWatchers)
 	mux.HandleFunc("/v1/sidetalks", c.handleSidetalk)
 	mux.HandleFunc("/v1/sidetalks/", c.handleSidetalk)
 	if dir := os.Getenv("WEBUI_DIR"); dir != "" {
@@ -173,6 +175,41 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, a)
+	case "usage":
+		in, out, _ := c.db.Usage(ctx, id)
+		writeJSON(w, 200, map[string]any{"input_tokens": in, "output_tokens": out})
+	case "watchers":
+		switch r.Method {
+		case http.MethodGet:
+			ws, err := c.db.ListWatchers(ctx, id, "")
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, ws)
+		case http.MethodPost:
+			var req struct {
+				Goal        string `json:"goal"`
+				MaxRechecks int    `json:"max_rechecks"`
+				Status      string `json:"status"`
+			}
+			if err := decode(r, &req); err != nil || strings.TrimSpace(req.Goal) == "" {
+				writeJSON(w, 400, map[string]any{"error": "goal is required"})
+				return
+			}
+			if _, err := c.db.GetAgent(ctx, id); err != nil {
+				writeJSON(w, 404, map[string]any{"error": "agent not found"})
+				return
+			}
+			w2, err := c.db.CreateWatcher(ctx, store.Watcher{AgentID: id, Goal: req.Goal, MaxRechecks: req.MaxRechecks, Status: req.Status})
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, w2)
+		default:
+			writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+		}
 	case "language":
 		// PATCH/POST /v1/agents/{id}/language {language: "zh"|"en"} — switch the
 		// agent's working language (also switches core-generated messages).
@@ -559,4 +596,59 @@ func (c *Core) handleSidetalk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, st)
+}
+
+// handleWatchers routes /v1/watchers[/{id}[/status]]: list all watchers or
+// manage one (PATCH status: active|achieved|exhausted|disabled, DELETE).
+func (c *Core) handleWatchers(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/watchers")
+	rest = strings.TrimPrefix(rest, "/")
+	if rest == "" {
+		agent := r.URL.Query().Get("agent")
+		status := r.URL.Query().Get("status")
+		ws, err := c.db.ListWatchers(r.Context(), agent, status)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, ws)
+		return
+	}
+	parts := strings.SplitN(rest, "/", 2)
+	id := parts[0]
+	action := ""
+	if len(parts) == 2 {
+		action = parts[1]
+	}
+	if r.Method == http.MethodDelete && action == "" {
+		if err := c.db.DeleteWatcher(r.Context(), id); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	if action == "status" && r.Method == http.MethodPost {
+		var req struct {
+			Status string `json:"status"`
+		}
+		if err := decode(r, &req); err != nil || req.Status == "" {
+			writeJSON(w, 400, map[string]any{"error": "status is required"})
+			return
+		}
+		if err := c.db.SetWatcherStatus(r.Context(), id, req.Status); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+	}
+	wt, err := c.db.GetWatcher(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, 404, map[string]any{"error": "watcher not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, wt)
 }

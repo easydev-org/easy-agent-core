@@ -253,10 +253,20 @@ func (c *Core) runAgent(agentID string) {
 		} else {
 			slog.Info("turn done", "agent", agentID, "reason", reason, "dur", time.Since(tstart))
 		}
-		// Terminal tools are report and ask: both move the agent to idle.
-		// Async/non-terminal ends (resource invoke, max-steps) stay working.
+		// Terminal tools are final-report and ask: they move the agent toward
+		// idle. Async/non-terminal ends (resource invoke, max-steps) stay working.
 		if reason == endReport || reason == endAsk {
-			_ = c.db.SetActivity(context.Background(), agentID, "idle")
+			// Before going idle: in-flight invokes mean WAITING (no watcher, no
+			// idle nudges); otherwise run the idle gate (todo reminder first,
+			// then goal watcher asking for goal-check). A published nudge wakes
+			// the agent for another turn, so it stays working.
+			if n, _ := c.db.InFlightInvocations(context.Background(), agentID); n > 0 {
+				_ = c.db.SetActivity(context.Background(), agentID, "waiting")
+			} else if act, _ := c.db.GetAgent(context.Background(), agentID); c.maybeIdleNudges(context.Background(), act) {
+				// nudge published: stays working
+			} else {
+				_ = c.db.SetActivity(context.Background(), agentID, "idle")
+			}
 		} else {
 			_ = c.db.SetActivity(context.Background(), agentID, "working")
 		}

@@ -6,7 +6,10 @@ import (
 	"strings"
 	"testing"
 
+	"time"
+
 	"github.com/easydev-org/easy-agent-core/internal/llm"
+	"github.com/easydev-org/easy-agent-core/internal/mq"
 	"github.com/easydev-org/easy-agent-core/internal/store"
 )
 
@@ -214,5 +217,154 @@ func TestSidetalkReportToolOnly(t *testing.T) {
 	}
 	if got := sidetalkSystemPrompt(store.Agent{ID: "a1"}, sidetalkMaxSteps); !strings.Contains(got, "ONE tool") {
 		t.Fatalf("system prompt: %s", got)
+	}
+}
+
+func TestWatcherIdleGating(t *testing.T) {
+	ctx := context.Background()
+	c, db := newTestCore(t)
+	_, _ = db.CreateAgent(ctx, "w1", "", "m", "", true)
+	// goal watcher attached
+	w, err := db.CreateWatcher(ctx, store.Watcher{AgentID: "w1", Goal: "ship the feature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// unfinished todo has HIGHER priority than the goal check
+	plan, _ := json.Marshal(todoDoc{Todos: []TodoItem{{Content: "finish tests", Status: "in_progress", Priority: "high"}}})
+	_ = db.SetPlan(ctx, "w1", plan)
+	a, _ := db.GetAgent(ctx, "w1")
+	// no queue in this test core -> publishSystem would nil-panic; set a fake
+	// queue that records messages.
+	q := &fakeQueue{}
+	c.q = q
+	if nudge := c.maybeIdleNudges(ctx, a); !nudge {
+		t.Fatal("unfinished todo must trigger an idle reminder")
+	}
+	if len(q.msgs) == 0 || q.msgs[0].Kind != "system" {
+		t.Fatalf("expected todo system reminder, got %+v", q.msgs)
+	}
+	if !strings.Contains(string(q.msgs[0].Body), "idle.todo.reminder") {
+		t.Fatalf("expected todo reminder key, got %s", string(q.msgs[0].Body))
+	}
+	// clear todo -> the goal watcher fires and asks for goal-check
+	clear, _ := json.Marshal(todoDoc{Todos: []TodoItem{}})
+	_ = db.SetPlan(ctx, "w1", clear)
+	q.msgs = nil
+	if nudge := c.maybeIdleNudges(ctx, a); !nudge {
+		t.Fatal("active watcher must trigger a goal-check nudge")
+	}
+	if len(q.msgs) == 0 || q.msgs[0].Source != "watcher" || !strings.Contains(string(q.msgs[0].Body), "watcher.goal_check") {
+		t.Fatalf("expected watcher goal-check message, got %+v", q.msgs)
+	}
+	// goal-check achieved=false -> watcher stays active, sends missing
+	res, _ := c.handleGoalCheck(ctx, "w1", map[string]any{"achieved": false, "reason": "not yet", "missing": "branch B"})
+	if !strings.Contains(res, "branch B") {
+		t.Fatalf("goal-check not_done: %s", res)
+	}
+	got, _ := db.GetWatcher(ctx, w.ID)
+	if got.Status != "active" || got.Attempts != 1 || got.Missing != "branch B" {
+		t.Fatalf("watcher after not_done: %+v", got)
+	}
+	// goal-check achieved=true -> watcher achieved/released
+	res, _ = c.handleGoalCheck(ctx, "w1", map[string]any{"achieved": true, "reason": "all done"})
+	if !strings.Contains(res, "released") {
+		t.Fatalf("goal-check done: %s", res)
+	}
+	got, _ = db.GetWatcher(ctx, w.ID)
+	if got.Status != "achieved" {
+		t.Fatalf("watcher after done: %+v", got)
+	}
+	// achieved watcher no longer triggers; no todo -> agent may go idle
+	q.msgs = nil
+	if nudge := c.maybeIdleNudges(ctx, a); nudge {
+		t.Fatal("achieved watcher must not nudge")
+	}
+}
+
+func TestInFlightInvokeMeansWaiting(t *testing.T) {
+	ctx := context.Background()
+	c, db := newTestCore(t)
+	_, _ = db.CreateAgent(ctx, "wait1", "", "m", "", true)
+	_ = db.CreateInvocation(ctx, store.Invocation{CallID: "c1", AgentID: "wait1", ServiceID: "s", ResourceType: "browser", ResourceID: "b1", Method: "evaluate", Status: "accepted"})
+	q := &fakeQueue{}
+	c.q = q
+	a, _ := db.GetAgent(ctx, "wait1")
+	_ = db.SetPlan(ctx, "wait1", json.RawMessage(`{"todos":[{"content":"x","status":"pending","priority":"high"}]}`))
+	if nudge := c.maybeIdleNudges(ctx, a); nudge {
+		t.Fatal("in-flight invoke means waiting, not idle: no nudges")
+	}
+	if len(q.msgs) != 0 {
+		t.Fatalf("expected no messages while waiting, got %+v", q.msgs)
+	}
+	if n, _ := db.InFlightInvocations(ctx, "wait1"); n != 1 {
+		t.Fatalf("in-flight count = %d, want 1", n)
+	}
+	_, _ = db.FinishInvocation(ctx, "c1", "done", json.RawMessage(`{}`), nil)
+	if n, _ := db.InFlightInvocations(ctx, "wait1"); n != 0 {
+		t.Fatalf("in-flight count after finish = %d, want 0", n)
+	}
+}
+
+type fakeQueue struct {
+	msgs []mq.Message
+}
+
+func (q *fakeQueue) Publish(_ context.Context, m mq.Message) error {
+	q.msgs = append(q.msgs, m)
+	return nil
+}
+func (q *fakeQueue) Fetch(context.Context, string, int, time.Duration) ([]mq.Message, error) {
+	return nil, nil
+}
+func (q *fakeQueue) Pending(context.Context, string) (uint64, error) { return 0, nil }
+func (q *fakeQueue) Claim(context.Context, string, string, time.Duration) (bool, error) {
+	return true, nil
+}
+func (q *fakeQueue) Renew(context.Context, string, string, time.Duration) (bool, error) {
+	return true, nil
+}
+func (q *fakeQueue) Release(context.Context, string, string) error { return nil }
+func (q *fakeQueue) Wake(context.Context, string) error            { return nil }
+func (q *fakeQueue) SubscribeWake() <-chan string                  { return nil }
+func (q *fakeQueue) Ping(context.Context) error                    { return nil }
+func (q *fakeQueue) Close()                                        {}
+func (q *fakeQueue) Conn() interface{}                             { return nil }
+
+func TestPeriodicReminders(t *testing.T) {
+	ctx := context.Background()
+	c, db := newTestCore(t)
+	_, _ = db.CreateAgent(ctx, "p1", "", "m", "", true)
+	_ = db.SetLanguage(ctx, "p1", "zh")
+	_ = db.SetPlan(ctx, "p1", json.RawMessage(`{"todos":[{"content":"x","status":"in_progress","priority":"high"}]}`))
+	_ = db.SetTodoUpdated(ctx, "p1", 0)
+	_ = db.AddUsage(ctx, "p1", 1000, 100)
+	// age the todo mark past the threshold
+	_, _ = db.DBExecForTest(ctx, `UPDATE agents SET todo_updated_at='2000-01-01 00:00:00', last_report_at='2000-01-01 00:00:00' WHERE id='p1'`)
+	q := &fakeQueue{}
+	c.q = q
+	hist := c.checkPeriodicReminders(ctx, "p1", nil)
+	if len(hist) != 2 || !strings.Contains(hist[0].Content, "todo") || !strings.Contains(hist[1].Content, "stage-report") {
+		t.Fatalf("expected stale todo + report reminders, got %+v", hist)
+	}
+	// second call within cooldown: no duplicates
+	hist2 := c.checkPeriodicReminders(ctx, "p1", nil)
+	if len(hist2) != 0 {
+		t.Fatalf("expected no duplicate reminders within cooldown, got %+v", hist2)
+	}
+	if len(q.msgs) != 2 {
+		t.Fatalf("expected 2 published system reminders, got %d", len(q.msgs))
+	}
+	// token-based stale todo: huge token delta since the todo mark
+	c2, db2 := newTestCore(t)
+	_, _ = db2.CreateAgent(ctx, "p2", "", "m", "", true)
+	_ = db2.SetPlan(ctx, "p2", json.RawMessage(`{"todos":[{"content":"x","status":"pending","priority":"high"}]}`))
+	_ = db2.SetTodoUpdated(ctx, "p2", 0)
+	_ = db2.SetLastReportAt(ctx, "p2")
+	_ = db2.AddUsage(ctx, "p2", 2_000_000, 1_100_000)
+	q2 := &fakeQueue{}
+	c2.q = q2
+	h := c2.checkPeriodicReminders(ctx, "p2", nil)
+	if len(h) != 1 || !strings.Contains(h[0].Content, "todo") {
+		t.Fatalf("expected token-based stale todo reminder, got %+v", h)
 	}
 }

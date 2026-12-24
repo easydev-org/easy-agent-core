@@ -40,7 +40,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 func (s *Store) Close() { _ = s.db.Close() }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, schema+sidetalkSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, schema+sidetalkSchema+watcherSchema); err != nil {
 		return err
 	}
 	return s.ensureTipColumn(ctx)
@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS agents (
   tip_id TEXT NOT NULL DEFAULT '',
   context_limit INTEGER NOT NULL DEFAULT 0,
   language TEXT NOT NULL DEFAULT 'en',
+  todo_updated_at TEXT NOT NULL DEFAULT '',
+  todo_token_mark INTEGER NOT NULL DEFAULT 0,
+  last_report_at TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

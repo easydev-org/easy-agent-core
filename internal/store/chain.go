@@ -76,6 +76,37 @@ func (s *Store) ensureTipColumn(ctx context.Context) error {
 			}
 		}
 	}
+	// todo / report bookkeeping columns (older databases)
+	addCol := func(col, ddl string) error {
+		r, e := s.db.QueryContext(ctx, `PRAGMA table_info(agents)`)
+		if e != nil {
+			return nil
+		}
+		has := false
+		for r.Next() {
+			var cid, notnull, pk int
+			var name, typ string
+			var dflt sql.NullString
+			if r.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == col {
+				has = true
+			}
+		}
+		r.Close()
+		if !has {
+			_, e = s.db.ExecContext(ctx, ddl)
+			return e
+		}
+		return nil
+	}
+	for _, c := range []struct{ col, ddl string }{
+		{"todo_updated_at", `ALTER TABLE agents ADD COLUMN todo_updated_at TEXT NOT NULL DEFAULT ''`},
+		{"todo_token_mark", `ALTER TABLE agents ADD COLUMN todo_token_mark INTEGER NOT NULL DEFAULT 0`},
+		{"last_report_at", `ALTER TABLE agents ADD COLUMN last_report_at TEXT NOT NULL DEFAULT ''`},
+	} {
+		if err := addCol(c.col, c.ddl); err != nil {
+			return err
+		}
+	}
 	// Backfill: agents without a tip point at their newest message.
 	_, _ = s.db.ExecContext(ctx, `UPDATE agents SET tip_id = COALESCE(
 		(SELECT id FROM agent_messages m WHERE m.agent_id = agents.id ORDER BY m.seq DESC LIMIT 1), '')

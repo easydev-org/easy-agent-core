@@ -19,6 +19,7 @@ const (
 	endResource = "resource"
 	endAsk      = "ask"
 	endMax      = "max-steps"
+	endWatcher  = "watcher"
 	endError    = "error"
 )
 
@@ -46,14 +47,35 @@ func toolDefs() []llm.ToolDef {
 			}},
 		}, "required": []any{"action"}},
 	}
-	report := llm.ToolDef{
-		Name: "report",
-		Description: "Deliver the final report to the user. THIS IS THE ONLY WAY TO FINISH A TURN " +
-			"and the only tool that puts the agent into idle. Plain text without a tool call is rejected by the checker.",
+	finalReport := llm.ToolDef{
+		Name: "final-report",
+		Description: "Deliver the FINAL report to the user and finish the turn (puts the agent idle). " +
+			"This is the only way to stop working; plain text without a tool call is rejected by the checker. " +
+			"Use stage-report for progress updates that do not end the turn.",
 		Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
-			"content": map[string]any{"type": "string", "description": "The report text."},
+			"content": map[string]any{"type": "string", "description": "The final report text."},
 			"status":  map[string]any{"type": "string", "enum": []any{"done", "blocked", "partial"}},
 		}, "required": []any{"content"}},
+	}
+	stageReport := llm.ToolDef{
+		Name: "stage-report",
+		Description: "Deliver a STAGE/progress report to the user WITHOUT ending the turn (the agent keeps working). " +
+			"Use it periodically to say what has been done so far; use final-report to finish.",
+		Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"content": map[string]any{"type": "string", "description": "The stage report text."},
+			"status":  map[string]any{"type": "string", "enum": []any{"done", "blocked", "partial", "in_progress"}},
+		}, "required": []any{"content"}},
+	}
+	goalCheck := llm.ToolDef{
+		Name: "goal-check",
+		Description: "Judge whether the watcher's GOAL has been achieved. Call ONLY when the watcher asks you to " +
+			"check the goal before stopping. Think first, then judge: achieved=true ends the goal; achieved=false " +
+			"must list what is still missing (missing) so you can keep working.",
+		Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"achieved": map[string]any{"type": "boolean", "description": "true when the goal is fully achieved."},
+			"reason":   map[string]any{"type": "string", "description": "Why the goal is or is not achieved."},
+			"missing":  map[string]any{"type": "string", "description": "When achieved=false: what is still missing / not done."},
+		}, "required": []any{"achieved", "reason"}},
 	}
 	res := llm.ToolDef{
 		Name: "resource",
@@ -113,7 +135,7 @@ func toolDefs() []llm.ToolDef {
 			}},
 		}, "required": []any{"questions"}},
 	}
-	return []llm.ToolDef{todo, report, res, invoke, imageRead, ask}
+	return []llm.ToolDef{todo, finalReport, stageReport, goalCheck, res, invoke, imageRead, ask}
 }
 
 // checkResult is what the agent-side checker reported for one step.
@@ -136,7 +158,7 @@ func checkStepLang(step, reportWithin int, calls []llm.ToolCall, text, lang stri
 		return checkResult{ok: false, message: coreMsg(lang, "checker.plain_text")}
 	}
 	for _, c := range calls {
-		if c.Name == "report" {
+		if c.Name == "final-report" || c.Name == "report" {
 			return checkResult{ok: true}
 		}
 	}
@@ -177,7 +199,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		tools := toolDefs()
 		// Last allowed step: restrict the model to report only.
 		if step+1 >= reportWithin {
-			tools = onlyReport(tools)
+			tools = onlyFinalReport(tools)
 		}
 		req := llm.ChatRequest{
 			Model:    agent.Model,
@@ -191,7 +213,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			ToolChoice: "required",
 		}
 		if step+1 >= reportWithin {
-			req.ToolChoice = "report"
+			req.ToolChoice = "final-report"
 		}
 		// Context-budget compaction (legacy semantics):
 		//  1. PROACTIVE: before each model step, if the estimated context
@@ -204,6 +226,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		var calls []llm.ToolCall
 		var stepErr error
 		finishReason := ""
+		var stepUsage *llm.Usage
 		for {
 			if budget, reason := compactThreshold(agent.ContextLimit, 0, DefaultForceCompactTokens); budget > 0 {
 				est := EstimateMessages(history) + EstimateTokens(req.System) + EstimateToolSchema(tools)
@@ -227,6 +250,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			calls = nil
 			stepErr = nil
 			finishReason = ""
+			stepUsage = nil
 			for ev := range stream {
 				switch ev.Type {
 				case llm.EventTextDelta, llm.EventReasoningDelta:
@@ -237,6 +261,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 					}
 				case llm.EventFinishStep:
 					finishReason = ev.FinishReason
+					stepUsage = ev.Usage
 				case llm.EventError:
 					stepErr = ev.Err
 				}
@@ -256,6 +281,16 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		}
 		if stepErr != nil {
 			return endError, stepErr
+		}
+		if stepUsage != nil {
+			_ = c.db.AddUsage(ctx, agent.ID, stepUsage.InputTokens, stepUsage.OutputTokens)
+		}
+		// WORKING periodic reminders (stale todo / no progress report) are
+		// injected as user messages into this step's history.
+		history = c.checkPeriodicReminders(ctx, agent.ID, history)
+		req.Messages = history
+		if tok, _ := c.db.InFlightInvocations(ctx, agent.ID); tok > 0 {
+			// waiting on async invokes: still working
 		}
 		// finishReason "stop" means the model ended the step with plain text
 		// instead of calling a tool. Persist the step and send a localized
@@ -316,9 +351,9 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 	return c.forceReport(ctx, agent.ID, coreMsg(agent.Language, "forced_report.reason"))
 }
 
-func onlyReport(tools []llm.ToolDef) []llm.ToolDef {
+func onlyFinalReport(tools []llm.ToolDef) []llm.ToolDef {
 	for _, t := range tools {
-		if t.Name == "report" {
+		if t.Name == "final-report" {
 			return []llm.ToolDef{t}
 		}
 	}
@@ -342,12 +377,13 @@ func formatInboxMessage(it mq.Message, id string) string {
 }
 
 func systemPrompt(agent store.Agent, reportWithin int) string {
-	p := fmt.Sprintf("You are an agent on the easy-agent platform. You have exactly six tools: todo, report, resource, invoke, image_read, ask.\n"+
+	p := fmt.Sprintf("You are an agent on the easy-agent platform. Your native tools: todo, final-report, stage-report, goal-check, resource, invoke, image_read, ask.\n"+
 		"Use todo(action=get|set, todos=[{content,status,priority}]) to manage your todo list (action=set replaces the whole list).\n"+
 		"Use resource(list|get) to discover resources and their methods. Use the invoke tool to call a method: its tool result is the resource service's SYNCHRONOUS verdict — either an ack (accepted; the call is running) or an error (invalid arguments/forbidden/unknown method, with params_schema in `hint`: fix the call and retry in the same turn). After an accepted invoke your turn ends immediately; the real result arrives later as a new message.\n"+
 		"Use image_read(file_code) to attach an image from the file service to the conversation.\n"+
 		"Use ask(question) to ask the user something when you need information; the answer arrives as a new message.\n"+
-		"Use report(content, status) to deliver the final answer. report is the ONLY way to finish: plain text without a tool call is rejected, and you must report within %d steps of the current question. Only report puts you into idle.\n", reportWithin)
+		"Use stage-report(content, status) to report progress WITHOUT ending the turn; use final-report(content, status) to deliver the final answer and finish. final-report is the ONLY way to finish: plain text without a tool call is rejected, and you must call final-report within %d steps of the current question. Only final-report puts you into idle.\n"+
+		"If a goal watcher is attached you may be asked to call goal-check(achieved, reason, missing) before stopping; do not stop without it.\n", reportWithin)
 	if normalizeLang(agent.Language) == "zh" {
 		p += "\n无论用户使用什么语言，你都必须始终用中文回复，并用中文进行思考。\n"
 	} else {
@@ -445,7 +481,7 @@ func (c *Core) runTool(ctx context.Context, agentID string, tc llm.ToolCall) (st
 	args := map[string]any{}
 	_ = json.Unmarshal([]byte(tc.Args), &args)
 	switch tc.Name {
-	case "report":
+	case "final-report", "report":
 		content, _ := args["content"].(string)
 		if content == "" {
 			content = tc.Args
@@ -454,12 +490,29 @@ func (c *Core) runTool(ctx context.Context, agentID string, tc llm.ToolCall) (st
 		if status == "" {
 			status = "done"
 		}
-		body, _ := json.Marshal(map[string]any{"content": content, "status": status})
+		body, _ := json.Marshal(map[string]any{"content": content, "status": status, "kind": "final-report"})
 		if _, err := c.db.AddReport(ctx, agentID, body); err != nil {
-			return "report failed: " + err.Error(), toolOutcome{terminate: true, reason: endError}, nil
+			return "final-report failed: " + err.Error(), toolOutcome{terminate: true, reason: endError}, nil
 		}
 		_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agentID, Role: "assistant", Content: body})
-		return "report submitted", toolOutcome{terminate: true, reason: endReport}, nil
+		_ = c.db.SetLastReportAt(ctx, agentID)
+		return "final report submitted", toolOutcome{terminate: true, reason: endReport}, nil
+	case "stage-report":
+		content, _ := args["content"].(string)
+		if content == "" {
+			content = tc.Args
+		}
+		status, _ := args["status"].(string)
+		if status == "" {
+			status = "in_progress"
+		}
+		body, _ := json.Marshal(map[string]any{"content": content, "status": status, "kind": "stage-report"})
+		_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agentID, Role: "assistant", Content: body})
+		_ = c.db.SetLastReportAt(ctx, agentID)
+		return "stage report submitted (turn continues)", toolOutcome{}, nil
+	case "goal-check":
+		res, out := c.handleGoalCheck(ctx, agentID, args)
+		return res, out, nil
 	case "ask":
 		qs, _ := args["questions"].([]any)
 		if len(qs) == 0 {
@@ -538,7 +591,7 @@ func (c *Core) runTool(ctx context.Context, agentID string, tc llm.ToolCall) (st
 		}
 		return res, out, nil
 	default:
-		return "unknown tool " + tc.Name + "; available tools: todo, report, resource, invoke, image_read, ask", toolOutcome{}, nil
+		return "unknown tool " + tc.Name + "; available tools: todo, final-report, stage-report, goal-check, resource, invoke, image_read, ask", toolOutcome{}, nil
 	}
 }
 
@@ -614,6 +667,8 @@ func (c *Core) handleTodo(ctx context.Context, agentID string, args map[string]a
 		if err := c.db.SetPlan(ctx, agentID, raw); err != nil {
 			return "todo save failed: " + err.Error(), toolOutcome{}
 		}
+		in, out, _ := c.db.Usage(ctx, agentID)
+		_ = c.db.SetTodoUpdated(ctx, agentID, in+out)
 		return todoResult(doc), toolOutcome{}
 	default:
 		return "todo rejected: unknown action " + action + " (use get|set)", toolOutcome{}
