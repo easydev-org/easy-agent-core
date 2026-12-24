@@ -45,9 +45,10 @@ type Ctx struct {
 	Resource  string
 	Method    string
 	Role      string
-	// Language is the agent's working language (zh/en), injected by core on the
-	// ARP envelope at NATS publish time (not part of the invoke payload);
-	// handlers use ctx.T(key, args...) through the SDK i18n catalog.
+	// Language is this call's lang (zh/en), read from the invoke payload's
+	// per-call `lang` field (core adds it to every invoke automatically). It is
+	// not persisted anywhere; handlers use ctx.T(key, args...) through the SDK
+	// i18n catalog.
 	Language string
 	// Cancel is cancelled when core sends cancel or the deadline passes.
 	Cancel context.Context
@@ -595,7 +596,7 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 	}()
 
 	hctx := &Ctx{Caller: *env.Caller, ServiceID: s.svc.ServiceID, CallID: env.CallID,
-		Resource: p.ResourceID, Method: p.Method, Role: role, Language: normalizeLang(env.Language), Cancel: cctx, catalog: s.svc.messages}
+		Resource: p.ResourceID, Method: p.Method, Role: role, Language: normalizeLang(p.Lang), Cancel: cctx, catalog: s.svc.messages}
 
 	// Run handler with panic recovery.
 	var result any

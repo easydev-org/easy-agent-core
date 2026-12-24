@@ -90,6 +90,9 @@ func TestEnvelopeLanguageReachesCtx(t *testing.T) {
 	if string(rp.Result) != `{"lang":"en","msg":"hello"}` {
 		t.Fatalf("result: %s", rp.Result)
 	}
-	// InvokePayload has no Language field any more.
-	var _ arp.InvokePayload = arp.InvokePayload{ResourceType: "demo", ResourceID: "d1", Method: "ping"}
+	// InvokePayload carries the per-call lang field injected by core.
+	p := arp.InvokePayload{ResourceType: "demo", ResourceID: "d1", Method: "ping", Lang: "zh"}
+	if p.Lang != "zh" {
+		t.Fatal("lang field")
+	}
 }

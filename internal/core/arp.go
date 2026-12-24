@@ -302,13 +302,12 @@ func (c *Core) invokeLanguage(agentID string) string {
 func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) (arp.ResultPayload, bool) {
 	payload := arp.InvokePayload{
 		ResourceType: inv.ResourceType, ResourceID: inv.ResourceID, Method: inv.Method,
+		Lang: c.invokeLanguage(inv.AgentID),
 		Args: inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
 	}
 	raw, _ := json.Marshal(payload)
-	// The agent's working language is NOT part of the invoke payload: core
-	// injects it automatically on the ARP envelope when publishing to NATS.
 	env := arp.Envelope{Protocol: arp.Version, Type: arp.TypeInvoke, MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),
-		ServiceID: svcID, CallID: inv.CallID, Caller: &arp.Caller{}, Language: c.invokeLanguage(inv.AgentID), Payload: raw,
+		ServiceID: svcID, CallID: inv.CallID, Caller: &arp.Caller{}, Payload: raw,
 		DedupKey: "invoke:" + inv.CallID + ":1"}
 	b, _ := json.Marshal(env)
 	nc := c.q.(*mq.NATS).Conn()
