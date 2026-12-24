@@ -388,7 +388,7 @@ location /files/ {
 **方法示例（manifest 节选）**
 
 ```jsonc
-{ "service_id": "github-res", "interface_version": "1.0.0",
+{ "service_id": "github-res", "interface_version": "0.0.1",
   "resource_types": [{ "type": "github.repo",
     "methods": [
       { "method_id": "commit_files", "effect": "write", "required_scope": "repo:write",

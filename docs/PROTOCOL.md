@@ -130,7 +130,7 @@ manifest 不再有 `session_scope`/`collaborative`/`exclusive_instance`，只有
   "method_id": "exec",
   "ui": { "card": "workspace/exec-card", "height": 220 }   // 该调用结果卡片模板
 }],
-"ui": { "base": "/res-ui/workspace-res/1.1.0/", "version": "1.1.0",
+"ui": { "base": "/res-ui/workspace-res/0.0.1/", "version": "0.0.1",
         "detail": "workspace/panel", "icon": "workspace/icon", "height": 260 }  // 实例面板
 ```
 
