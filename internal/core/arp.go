@@ -291,21 +291,24 @@ func (b *arpBridge) handleEvent(data []byte) {
 // ...). The verdict becomes the invoke tool's tool result; only after "accepted"
 // does the turn end and the real result arrive later as a resource/result
 // message.
-func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) (arp.ResultPayload, bool) {
-	var args map[string]any
-	_ = json.Unmarshal(inv.Args, &args)
-	lang := "en"
-	if a, aerr := c.db.GetAgent(context.Background(), inv.AgentID); aerr == nil {
-		lang = normalizeLang(a.Language)
+// invokeLanguage returns the agent's working language (zh/en) for an invocation.
+func (c *Core) invokeLanguage(agentID string) string {
+	if a, aerr := c.db.GetAgent(context.Background(), agentID); aerr == nil {
+		return normalizeLang(a.Language)
 	}
+	return "en"
+}
+
+func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) (arp.ResultPayload, bool) {
 	payload := arp.InvokePayload{
 		ResourceType: inv.ResourceType, ResourceID: inv.ResourceID, Method: inv.Method,
-		Language: lang,
-		Args:     inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
+		Args: inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
 	}
 	raw, _ := json.Marshal(payload)
+	// The agent's working language is NOT part of the invoke payload: core
+	// injects it automatically on the ARP envelope when publishing to NATS.
 	env := arp.Envelope{Protocol: arp.Version, Type: arp.TypeInvoke, MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),
-		ServiceID: svcID, CallID: inv.CallID, Caller: &arp.Caller{}, Payload: raw,
+		ServiceID: svcID, CallID: inv.CallID, Caller: &arp.Caller{}, Language: c.invokeLanguage(inv.AgentID), Payload: raw,
 		DedupKey: "invoke:" + inv.CallID + ":1"}
 	b, _ := json.Marshal(env)
 	nc := c.q.(*mq.NATS).Conn()

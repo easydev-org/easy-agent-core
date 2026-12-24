@@ -14,17 +14,21 @@ const Version = "arp/1"
 
 // Envelope is the common wire envelope for every ARP message.
 type Envelope struct {
-	Protocol  string          `json:"protocol"`
-	Type      string          `json:"type"`
-	MsgID     string          `json:"msg_id"`
-	TS        string          `json:"ts"`
-	ServiceID string          `json:"service_id,omitempty"`
-	CallID    string          `json:"call_id,omitempty"`
-	EventID   string          `json:"event_id,omitempty"`
-	TraceID   string          `json:"trace_id,omitempty"`
-	Caller    *Caller         `json:"caller,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
-	DedupKey  string          `json:"dedup_key,omitempty"`
+	Protocol  string  `json:"protocol"`
+	Type      string  `json:"type"`
+	MsgID     string  `json:"msg_id"`
+	TS        string  `json:"ts"`
+	ServiceID string  `json:"service_id,omitempty"`
+	CallID    string  `json:"call_id,omitempty"`
+	EventID   string  `json:"event_id,omitempty"`
+	TraceID   string  `json:"trace_id,omitempty"`
+	Caller    *Caller `json:"caller,omitempty"`
+	// Language is the agent's working language (zh/en). Injected by core on the
+	// envelope when publishing to NATS — never sent inside the invoke payload or
+	// by the model. Resource servers read it as ctx.Language.
+	Language string          `json:"language,omitempty"`
+	Payload  json.RawMessage `json:"payload,omitempty"`
+	DedupKey string          `json:"dedup_key,omitempty"`
 }
 
 // Caller carries no agent identity. The provider only ever sees the
@@ -127,7 +131,6 @@ type InvokePayload struct {
 	ResourceType   string          `json:"resource_type"`
 	ResourceID     string          `json:"resource_id"`
 	Method         string          `json:"method"`
-	Language       string          `json:"language,omitempty"` // agent working language for localized results
 	Args           json.RawMessage `json:"args"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	DeadlineMS     int             `json:"deadline_ms,omitempty"`

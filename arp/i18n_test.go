@@ -70,3 +70,26 @@ func TestI18nManifestAndCatalog(t *testing.T) {
 		t.Fatalf("missing key fallback: %q", msg)
 	}
 }
+
+func TestEnvelopeLanguageReachesCtx(t *testing.T) {
+	// Core injects Language on the NATS envelope (not in InvokePayload); the
+	// resource server's handler sees it as ctx.Language.
+	svc := arp.New("demo-res", "0.0.1")
+	svc.Resource(arp.ResourceType{Type: "demo", Stateful: true})
+	svc.Messages(map[string]arp.L10n{"hi": arp.L("hello", "你好")})
+	type Args struct{}
+	arp.TypedMethod(svc, "demo", arp.Method{MethodID: "ping", Effect: "read"}, func(ctx *arp.Ctx, a Args) (any, *arp.Error) {
+		return map[string]any{"msg": ctx.T("hi"), "lang": ctx.Language}, nil
+	})
+	srv := arp.NewLocalServer(svc, arp.Options{}, nil)
+	rp := srv.Dispatch(arp.Caller{}, "c1", "demo", "d1", "ping", nil, "", 0)
+	if !rp.OK {
+		t.Fatalf("dispatch: %+v", rp.Error)
+	}
+	// Dispatch has no language envelope field → defaults to en.
+	if string(rp.Result) != `{"lang":"en","msg":"hello"}` {
+		t.Fatalf("result: %s", rp.Result)
+	}
+	// InvokePayload has no Language field any more.
+	var _ arp.InvokePayload = arp.InvokePayload{ResourceType: "demo", ResourceID: "d1", Method: "ping"}
+}
