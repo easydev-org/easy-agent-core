@@ -32,6 +32,9 @@ func main() {
 		webuiDir = flag.String("webui-dir", envOr("WEBUI_DIR", ""), "web UI dist directory served at /webui/")
 	)
 	flag.Parse()
+	// Lifetime: if started by the launcher, die (with the whole process group)
+	// when the launcher exits.
+	arp.WatchParentDeath()
 	if *webuiDir != "" {
 		_ = os.Setenv("WEBUI_DIR", *webuiDir)
 	}
