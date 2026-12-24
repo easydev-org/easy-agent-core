@@ -386,37 +386,35 @@ func (s *Server) Run(ctx context.Context) error {
 	}); err != nil {
 		return fmt.Errorf("arp: stream RES_PROVISION_RESULT: %w", err)
 	}
-	if len(s.svc.provisions) > 0 {
-		pcons, err := js.CreateOrUpdateConsumer(ctx, "RES_PROVISION", jetstream.ConsumerConfig{
-			Durable:       "provision_" + sanitize(s.svc.ServiceID),
-			FilterSubject: "agent.res." + s.svc.ServiceID + ".provision",
-			AckPolicy:     jetstream.AckExplicitPolicy,
-			AckWait:       2 * time.Minute,
-			MaxDeliver:    -1,
-		})
-		if err != nil {
-			return fmt.Errorf("arp: provision consumer: %w", err)
-		}
-		pcc, err := pcons.Consume(func(m jetstream.Msg) {
-			s.handleProvisionMsg(m)
-		})
-		if err != nil {
-			return fmt.Errorf("arp: provision consume: %w", err)
-		}
-		defer pcc.Stop()
-		if len(s.svc.deprovisions) > 0 || true {
-			dcons, derr := js.CreateOrUpdateConsumer(ctx, "RES_PROVISION", jetstream.ConsumerConfig{
-				Durable:       "deprovision_" + sanitize(s.svc.ServiceID),
-				FilterSubject: "agent.res." + s.svc.ServiceID + ".deprovision",
-				AckPolicy:     jetstream.AckExplicitPolicy,
-				AckWait:       2 * time.Minute,
-				MaxDeliver:    -1,
-			})
-			if derr == nil {
-				if dcc, cerr := dcons.Consume(func(m jetstream.Msg) { s.handleDeprovisionMsg(m) }); cerr == nil {
-					defer dcc.Stop()
-				}
-			}
+	// Always consume provision/deprovision: the SDK remembers resource_id → role
+	// from provision messages even when the service registers no provision handler.
+	pcons, err := js.CreateOrUpdateConsumer(ctx, "RES_PROVISION", jetstream.ConsumerConfig{
+		Durable:       "provision_" + sanitize(s.svc.ServiceID),
+		FilterSubject: "agent.res." + s.svc.ServiceID + ".provision",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       2 * time.Minute,
+		MaxDeliver:    -1,
+	})
+	if err != nil {
+		return fmt.Errorf("arp: provision consumer: %w", err)
+	}
+	pcc, err := pcons.Consume(func(m jetstream.Msg) {
+		s.handleProvisionMsg(m)
+	})
+	if err != nil {
+		return fmt.Errorf("arp: provision consume: %w", err)
+	}
+	defer pcc.Stop()
+	dcons, derr := js.CreateOrUpdateConsumer(ctx, "RES_PROVISION", jetstream.ConsumerConfig{
+		Durable:       "deprovision_" + sanitize(s.svc.ServiceID),
+		FilterSubject: "agent.res." + s.svc.ServiceID + ".deprovision",
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       2 * time.Minute,
+		MaxDeliver:    -1,
+	})
+	if derr == nil {
+		if dcc, cerr := dcons.Consume(func(m jetstream.Msg) { s.handleDeprovisionMsg(m) }); cerr == nil {
+			defer dcc.Stop()
 		}
 	}
 
