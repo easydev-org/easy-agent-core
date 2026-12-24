@@ -1,0 +1,5 @@
+/easy-agent
+/workspace-res
+*.qcow2
+*.raw
+*.log

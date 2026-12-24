@@ -1,0 +1,336 @@
+package core
+
+import (
+	"os"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/easydev-org/easy-agent-core/arp"
+	"github.com/easydev-org/easy-agent-core/internal/mq"
+	"github.com/easydev-org/easy-agent-core/internal/store"
+)
+
+// Handler returns the HTTP API of the core.
+func (c *Core) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "replica": c.cfg.ReplicaID})
+	})
+	mux.HandleFunc("/v1/agents", c.handleAgents)
+	mux.HandleFunc("/v1/agents/", c.handleAgent)
+	mux.HandleFunc("/v1/grants", c.handleGrants)
+	mux.HandleFunc("/v1/services", c.handleServices)
+	mux.HandleFunc("/internal/register", c.handleRegister)
+	mux.HandleFunc("/v1/resource-requests", c.handleResourceRequests)
+	mux.HandleFunc("/v1/resource-requests/", c.handleResourceRequests)
+	mux.HandleFunc("/v1/invocations/", c.handleInvocation)
+	if dir := os.Getenv("WEBUI_DIR"); dir != "" {
+		fs := http.FileServer(http.Dir(dir))
+		mux.HandleFunc("/webui/", func(w http.ResponseWriter, r *http.Request) {
+			http.StripPrefix("/webui/", fs).ServeHTTP(w, r)
+		})
+		// optional root redirect for convenience
+		mux.HandleFunc("/webui", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/webui/", http.StatusFound)
+		})
+	}
+	if c.files != nil {
+		mux.HandleFunc("/v1/files", c.files.handleUpload)
+		mux.HandleFunc("/v1/files/", c.files.handleMeta)
+		mux.HandleFunc("/files/", c.files.handleContent)
+	}
+	return mux
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func decode(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func (c *Core) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]any{"error": "POST only"})
+		return
+	}
+	var m arp.Manifest
+	if err := decode(r, &m); err != nil || m.ServiceID == "" {
+		writeJSON(w, 400, map[string]any{"error": "invalid manifest"})
+		return
+	}
+	raw, _ := json.Marshal(m)
+	if err := c.db.UpsertService(r.Context(), m.ServiceID, raw); err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	c.mu.Lock()
+	c.svc[m.ServiceID] = m
+	c.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (c *Core) handleServices(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	out := make([]arp.Manifest, 0, len(c.svc))
+	for _, m := range c.svc {
+		out = append(out, m)
+	}
+	c.mu.Unlock()
+	writeJSON(w, 200, out)
+}
+
+func (c *Core) handleAgents(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet:
+		rows, err := c.db.AllAgents(ctx)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, rows)
+	case http.MethodPost:
+		var req struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Model        string `json:"model"`
+			SystemPrompt string `json:"system_prompt"`
+			Online       bool   `json:"online"`
+		}
+		if err := decode(r, &req); err != nil || req.ID == "" {
+			writeJSON(w, 400, map[string]any{"error": "id is required"})
+			return
+		}
+		if req.Model == "" {
+			req.Model = c.cfg.Model
+		}
+		a, err := c.db.CreateAgent(ctx, req.ID, req.Name, req.Model, req.SystemPrompt, req.Online)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, a)
+	default:
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+	}
+}
+
+// handleAgent routes /v1/agents/{id}[/action].
+func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/agents/")
+	parts := strings.SplitN(rest, "/", 2)
+	id := parts[0]
+	if id == "" {
+		writeJSON(w, 400, map[string]any{"error": "missing id"})
+		return
+	}
+	action := ""
+	if len(parts) == 2 {
+		action = parts[1]
+	}
+	ctx := r.Context()
+	switch action {
+	case "":
+		if r.Method == http.MethodDelete {
+			if err := c.db.DeleteAgent(ctx, id); err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		a, err := c.db.GetAgent(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, 404, map[string]any{"error": "not found"})
+			return
+		}
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, a)
+	case "online", "offline":
+		online := action == "online"
+		if err := c.db.SetOnline(ctx, id, online); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		if online {
+			// Wake via NATS: pending inbox messages are drained in one batch.
+			_ = c.q.Wake(ctx, id)
+		}
+		a, _ := c.db.GetAgent(ctx, id)
+		writeJSON(w, 200, a)
+	case "messages":
+		msgs, err := c.db.Messages(ctx, id, 200)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, msgs)
+	case "inbox":
+		n, err := c.q.Pending(ctx, id)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"pending": n})
+	case "send":
+		var req struct {
+			Text   string `json:"text"`
+			Source string `json:"source"`
+			Kind   string `json:"kind"`
+		}
+		if err := decode(r, &req); err != nil || req.Text == "" {
+			writeJSON(w, 400, map[string]any{"error": "text is required"})
+			return
+		}
+		if req.Source == "" {
+			req.Source = "user"
+		}
+		if req.Kind == "" {
+			req.Kind = "message"
+		}
+		body, _ := json.Marshal(map[string]any{"text": req.Text})
+		if err := c.q.Publish(ctx, mq.Message{AgentID: id, Source: req.Source, Kind: req.Kind, Body: body}); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case "reports":
+		reps, err := c.db.Reports(ctx, id)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, reps)
+	case "plan":
+		p, err := c.db.GetPlan(ctx, id)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"plan": json.RawMessage(p)})
+	case "invocations":
+		invs, err := c.db.InvocationsForAgent(ctx, id)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, invs)
+	default:
+		writeJSON(w, 404, map[string]any{"error": "unknown action"})
+	}
+}
+
+func (c *Core) handleGrants(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet:
+		agent := r.URL.Query().Get("agent")
+		gs, err := c.db.ListGrants(ctx, agent)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, gs)
+	case http.MethodPost:
+		var g store.Grant
+		if err := decode(r, &g); err != nil || g.AgentID == "" {
+			writeJSON(w, 400, map[string]any{"error": "agent_id is required"})
+			return
+		}
+		if err := c.db.Grant(ctx, g); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		// Tell the resource service which role this resource_id carries (provider
+		// remembers resource_id → role; no agent identity is sent).
+		if svcID := c.serviceIDForType(g.ResourceType); svcID != "" {
+			_ = c.publishProvisionRole(ctx, svcID, "provision", g.ResourceType, g.ResourceID, g.Role, g.Scope, 0)
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	case http.MethodDelete:
+		agent := r.URL.Query().Get("agent")
+		rt := r.URL.Query().Get("resource_type")
+		rid := r.URL.Query().Get("resource_id")
+		n, err := c.db.RevokeGrants(ctx, agent, rt, rid)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		if svcID := c.serviceIDForType(rt); svcID != "" {
+			_ = c.publishProvisionRole(ctx, svcID, "deprovision", rt, rid, "", "", 0)
+		}
+		writeJSON(w, 200, map[string]any{"revoked": n})
+	default:
+		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
+	}
+}
+
+
+var _ = strconv.Itoa
+var _ = time.Now
+
+
+// handleInvocation: GET /v1/invocations/{call_id} -> invocation + UI hint from
+// the manifest of the serving resource service (card template/data for iframe).
+func (c *Core) handleInvocation(w http.ResponseWriter, r *http.Request) {
+	callID := strings.TrimPrefix(r.URL.Path, "/v1/invocations/")
+	if callID == "" {
+		writeJSON(w, 404, map[string]any{"error": "missing call_id"})
+		return
+	}
+	inv, err := c.db.GetInvocation(r.Context(), callID)
+	if err == store.ErrNotFound {
+		writeJSON(w, 404, map[string]any{"error": "invocation not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	var card, detail, base, version string
+	var height int
+	c.mu.Lock()
+	if m, ok := c.svc[inv.ServiceID]; ok {
+		for _, rt := range m.ResourceTypes {
+			if rt.Type != inv.ResourceType {
+				continue
+			}
+			if rt.UI != nil {
+				card, detail, base, version, height = rt.UI.Card, rt.UI.Detail, rt.UI.Base, rt.UI.Version, rt.UI.Height
+			}
+			for _, me := range rt.Methods {
+				if me.MethodID == inv.Method && me.UI != nil {
+					if me.UI.Card != "" {
+						card = me.UI.Card
+					}
+					if base == "" {
+						base = me.UI.Base
+					}
+					if me.UI.Height > 0 {
+						height = me.UI.Height
+					}
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+	writeJSON(w, 200, map[string]any{
+		"call_id": inv.CallID, "agent_id": inv.AgentID, "service_id": inv.ServiceID,
+		"resource_type": inv.ResourceType, "resource_id": inv.ResourceID, "method": inv.Method,
+		"args": json.RawMessage(inv.Args), "status": inv.Status,
+		"result": json.RawMessage(inv.Result), "error": json.RawMessage(inv.Error),
+		"ui": map[string]any{"card": card, "detail": detail, "base": base, "version": version, "height": height},
+	})
+}

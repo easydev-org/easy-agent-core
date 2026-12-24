@@ -1,0 +1,325 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/easydev-org/easy-agent-core/arp"
+	"github.com/easydev-org/easy-agent-core/internal/mq"
+	"github.com/easydev-org/easy-agent-core/internal/store"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// arpBridge wires the core to resource services over NATS per ARP v1.
+type arpBridge struct {
+	core *Core
+	nc   *nats.Conn
+	js   jetstream.JetStream
+	mu   sync.Mutex
+	seen map[string]bool // event dedup (bounded-ish; v1 prototype)
+}
+
+func (c *Core) startARP(ctx context.Context) error {
+	nc := c.q.(*mq.NATS).Conn()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return err
+	}
+	// Ensure streams (idempotent, same definitions as the SDK).
+	for _, cfg := range []jetstream.StreamConfig{
+		{Name: "RES_INVOKE", Subjects: []string{"agent.res.*.invoke", "agent.res.*.cancel"}, Storage: jetstream.FileStorage, MaxAge: time.Hour},
+		{Name: "RES_RESULT", Subjects: []string{"agent.res.*.ack", "agent.res.*.progress", "agent.res.*.result"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
+		{Name: "RES_MANIFEST", Subjects: []string{"agent.res.*.manifest"}, Storage: jetstream.FileStorage, MaxAge: 30 * 24 * time.Hour},
+		{Name: "RES_PROVISION", Subjects: []string{"agent.res.*.provision", "agent.res.*.deprovision"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
+		{Name: "RES_PROVISION_RESULT", Subjects: []string{"agent.res.*.provision_result"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
+		{Name: "RES_EVENT", Subjects: []string{"agent.res.*.event"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
+	} {
+		if _, err := js.CreateOrUpdateStream(ctx, cfg); err != nil {
+			return fmt.Errorf("arp core stream %s: %w", cfg.Name, err)
+		}
+	}
+	b := &arpBridge{core: c, nc: nc, js: js, seen: map[string]bool{}}
+	c.arp = b
+	// Durable consumer for all results (ack/progress/result).
+	cons, err := js.CreateOrUpdateConsumer(ctx, "RES_RESULT", jetstream.ConsumerConfig{
+		Durable: "core", FilterSubject: "agent.res.*.result", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := cons.Consume(func(m jetstream.Msg) {
+		b.handleResult(m.Data())
+		_ = m.Ack()
+	}); err != nil {
+		return err
+	}
+	evCons, err := js.CreateOrUpdateConsumer(ctx, "RES_EVENT", jetstream.ConsumerConfig{
+		Durable: "core-events", FilterSubject: "agent.res.*.event", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := evCons.Consume(func(m jetstream.Msg) {
+		b.handleEvent(m.Data())
+		_ = m.Ack()
+	}); err != nil {
+		return err
+	}
+	prov, err := js.CreateOrUpdateConsumer(ctx, "RES_PROVISION_RESULT", jetstream.ConsumerConfig{
+		Durable: "core-provision", FilterSubject: "agent.res.*.provision_result", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := prov.Consume(func(m jetstream.Msg) {
+		b.handleProvisionResult(m.Data())
+		_ = m.Ack()
+	}); err != nil {
+		return err
+	}
+	man, err := js.CreateOrUpdateConsumer(ctx, "RES_MANIFEST", jetstream.ConsumerConfig{
+		Durable: "core-manifests", FilterSubject: "agent.res.*.manifest", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := man.Consume(func(m jetstream.Msg) {
+		b.handleManifest(m.Data())
+		_ = m.Ack()
+	}); err != nil {
+		return err
+	}
+	_ = nc.Flush()
+	return nil
+}
+
+func (b *arpBridge) handleManifest(data []byte) {
+	var env arp.Envelope
+	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeManifest {
+		return
+	}
+	var m arp.Manifest
+	if json.Unmarshal(env.Payload, &m) != nil || m.ServiceID == "" {
+		return
+	}
+	raw, _ := json.Marshal(m)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.core.db.UpsertService(ctx, m.ServiceID, raw); err != nil {
+		slog.Warn("arp manifest store", "err", err)
+		return
+	}
+	b.core.mu.Lock()
+	b.core.svc[m.ServiceID] = m
+	b.core.mu.Unlock()
+	slog.Info("arp manifest registered", "service", m.ServiceID, "version", m.InterfaceVersion, "types", len(m.ResourceTypes))
+}
+
+func (b *arpBridge) handleResult(data []byte) {
+	var env arp.Envelope
+	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeResult || env.CallID == "" {
+		return
+	}
+	var p arp.ResultPayload
+	if json.Unmarshal(env.Payload, &p) != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	inv, err := b.core.db.GetInvocation(ctx, env.CallID)
+	if err != nil {
+		return
+	}
+	status := "done"
+	if !p.OK {
+		status = "failed"
+	}
+	var errJSON json.RawMessage
+	if p.Error != nil {
+		errJSON, _ = json.Marshal(p.Error)
+	}
+	updated, err := b.core.db.FinishInvocation(ctx, env.CallID, status, p.Result, errJSON)
+	if err != nil || !updated {
+		return // duplicate / already terminal
+	}
+	// Child resources (branch, PR) returned by a resource method: grant them to
+	// the calling agent automatically and tell the provider the role.
+	if p.OK && len(p.Result) > 0 {
+		var res map[string]any
+		if json.Unmarshal(p.Result, &res) == nil {
+			for key, typ := range map[string]string{"branch_resource_id": "github.branch", "pr_resource_id": "github.pr"} {
+				if rid, _ := res[key].(string); rid != "" {
+					_ = b.core.db.Grant(ctx, store.Grant{AgentID: inv.AgentID, ResourceType: typ, ResourceID: rid, Method: "*", Role: "developer", Scope: ""})
+					_ = b.core.publishProvisionRole(ctx, inv.ServiceID, "provision", typ, rid, "developer", "", 0)
+				}
+			}
+		}
+	}
+	body, _ := json.Marshal(map[string]any{
+		"call_id": env.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+		"method": inv.Method, "ok": p.OK, "result": rawOrNil(p.Result), "error": p.Error, "role": p.Role,
+	})
+	if p.Error != nil && p.Error.Code == arp.ErrAPIChanged {
+		b.core.noteAPIChanged(inv.ServiceID)
+	}
+	_ = b.core.q.Publish(ctx, mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
+		Body: body, CallID: env.CallID, DedupKey: "result:" + env.CallID})
+}
+
+func rawOrNil(r json.RawMessage) any {
+	if len(r) == 0 {
+		return nil
+	}
+	var v any
+	_ = json.Unmarshal(r, &v)
+	return v
+}
+
+func (b *arpBridge) handleEvent(data []byte) {
+	var env arp.Envelope
+	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeEvent {
+		return
+	}
+	var p arp.EventPayload
+	if json.Unmarshal(env.Payload, &p) != nil {
+		return
+	}
+	key := env.EventID
+	if p.DedupKey != "" {
+		key += "|" + p.DedupKey
+	}
+	b.mu.Lock()
+	if b.seen[key] {
+		b.mu.Unlock()
+		return
+	}
+	b.seen[key] = true
+	b.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Events carry no target agents: route to whoever holds a grant for this
+	// resource_id (or a wildcard grant covering its type).
+	type tgt struct {
+		agentID string
+		grantID string
+	}
+	var targets []tgt
+	grants, _ := b.core.db.ListGrants(ctx, "")
+	seen := map[string]bool{}
+	for _, g := range grants {
+		if !g.Active || (g.ExpiresAt != nil && g.ExpiresAt.Before(time.Now())) {
+			continue
+		}
+		if g.ResourceType != "*" && g.ResourceType != p.ResourceType {
+			continue
+		}
+		if !eventGrantMatches(g.ResourceID, p.ResourceID, g.Role) {
+			continue
+		}
+		k := g.AgentID + "|" + g.ResourceID
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		targets = append(targets, tgt{agentID: g.AgentID, grantID: g.ResourceID})
+	}
+	for _, t := range targets {
+		body, _ := json.Marshal(map[string]any{"event_type": p.EventType, "resource_type": p.ResourceType,
+			"resource_id": p.ResourceID, "payload": rawOrNil(p.Payload)})
+		_ = b.core.q.Publish(ctx, mq.Message{AgentID: t.agentID, Source: "resource", Kind: "event", Body: body})
+	}
+}
+
+// sendInvokeARP publishes an Invoke envelope to NATS.
+func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) {
+	var args map[string]any
+	_ = json.Unmarshal(inv.Args, &args)
+	payload := arp.InvokePayload{
+		ResourceType: inv.ResourceType, ResourceID: inv.ResourceID, Method: inv.Method,
+		Args: inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
+	}
+	raw, _ := json.Marshal(payload)
+	env := arp.Envelope{Protocol: arp.Version, Type: arp.TypeInvoke, MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),
+		ServiceID: svcID, CallID: inv.CallID, Caller: &arp.Caller{}, Payload: raw,
+		DedupKey: "invoke:" + inv.CallID + ":1"}
+	b, _ := json.Marshal(env)
+	nc := c.q.(*mq.NATS).Conn()
+	msg := &nats.Msg{Subject: "agent.res." + svcID + ".invoke", Data: b,
+		Header: nats.Header{"Nats-Msg-Id": []string{env.DedupKey}}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if c.arp == nil {
+		_ = c.failInvocation(inv, "arp bridge not started")
+		return
+	}
+	if _, err := c.arp.js.PublishMsg(ctx, msg); err != nil {
+		slog.Error("arp publish invoke", "call", inv.CallID, "err", err)
+		_ = c.failInvocation(inv, "publish invoke failed: "+err.Error())
+		return
+	}
+	_ = nc.FlushTimeout(2 * time.Second)
+	_, _ = c.db.MarkInvocationStatus(context.Background(), inv.CallID, "pending", "accepted")
+}
+
+func (c *Core) noteAPIChanged(serviceID string) {
+	slog.Warn("resource api changed; refresh manifest for agent", "service", serviceID)
+}
+
+func newID16() string {
+	var b [16]byte
+	if _, err := randRead(b[:]); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return fmt.Sprintf("%x", b)
+}
+
+var _ = errors.New
+var _ = strings.TrimSpace
+
+func (c *Core) failInvocation(inv store.Invocation, msg string) error {
+	errJSON, _ := json.Marshal(arp.Error{Code: arp.ErrUnavailable, Message: msg})
+	ok, _ := c.db.FinishInvocation(context.Background(), inv.CallID, "failed", nil, errJSON)
+	if !ok {
+		return nil
+	}
+	body, _ := json.Marshal(map[string]any{"call_id": inv.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+		"method": inv.Method, "ok": false, "error": map[string]any{"code": arp.ErrUnavailable, "message": msg}})
+	return c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
+		Body: body, CallID: inv.CallID, DedupKey: "result:" + inv.CallID})
+}
+
+
+// eventGrantMatches: exact match, wildcard, scoped grant of the same resource
+// (github.repo/o/r#scope matches base event), or parent repo grant for a child
+// resource event (maintainers see child branch/pr events).
+func eventGrantMatches(grantRID, eventRID, grantRole string) bool {
+	if grantRID == "*" || grantRID == eventRID {
+		return true
+	}
+	if strings.HasPrefix(grantRID, eventRID+"#") {
+		return true
+	}
+	base := func(s string) string {
+		if i := strings.Index(s, "#"); i >= 0 {
+			return s[:i]
+		}
+		return s
+	}
+	if base(grantRID) == base(eventRID) {
+		return true
+	}
+	if strings.HasPrefix(eventRID, grantRID+"/") && grantRole == "maintainer" {
+		return true
+	}
+	if idx := strings.Index(eventRID, "/"); idx > 0 {
+		// parent of github.branch/... or github.pr/... is github.repo/<o>/<r>
+	}
+	return false
+}
