@@ -44,6 +44,20 @@ func structSchema(t reflect.Type) map[string]any {
 		if rule["desc"] != "" {
 			s["description"] = rule["desc"]
 		}
+		// localized field descriptions: desc_en/desc_zh -> schema `descriptions`
+		descs := map[string]any{}
+		for _, lang := range []string{"en", "zh", "ja", "fr", "de", "es", "ko", "ru"} {
+			if v := rule["desc_"+lang]; v != "" {
+				descs[lang] = v
+			}
+		}
+		// convenience: desc_zh + no desc_en means desc is the English fallback
+		if _, ok := descs["en"]; !ok && rule["desc"] != "" {
+			descs["en"] = rule["desc"]
+		}
+		if len(descs) > 0 {
+			s["descriptions"] = descs
+		}
 		props[name] = s
 		if req {
 			required = append(required, name)

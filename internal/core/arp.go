@@ -294,9 +294,14 @@ func (b *arpBridge) handleEvent(data []byte) {
 func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) (arp.ResultPayload, bool) {
 	var args map[string]any
 	_ = json.Unmarshal(inv.Args, &args)
+	lang := "en"
+	if a, aerr := c.db.GetAgent(context.Background(), inv.AgentID); aerr == nil {
+		lang = normalizeLang(a.Language)
+	}
 	payload := arp.InvokePayload{
 		ResourceType: inv.ResourceType, ResourceID: inv.ResourceID, Method: inv.Method,
-		Args: inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
+		Language: lang,
+		Args:     inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
 	}
 	raw, _ := json.Marshal(payload)
 	env := arp.Envelope{Protocol: arp.Version, Type: arp.TypeInvoke, MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),

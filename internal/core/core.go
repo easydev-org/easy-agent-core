@@ -311,11 +311,15 @@ func (c *Core) runResourceTool(ctx context.Context, agentID string, args map[str
 // api_changed / unknown method) with the method's params_schema as a hint so
 // the model can correct the call in the SAME turn.
 func (c *Core) runInvokeTool(ctx context.Context, agentID string, args map[string]any) (string, bool, bool) {
+	lang := "en"
+	if a, aerr := c.db.GetAgent(ctx, agentID); aerr == nil {
+		lang = normalizeLang(a.Language)
+	}
 	rt, _ := args["resource_type"].(string)
 	rid, _ := args["resource_id"].(string)
 	method, _ := args["method"].(string)
 	if rt == "" || rid == "" || method == "" {
-		return c.invokeErrJSON("", "", "", "invalid_args", map[string]any{
+		return c.invokeErrJSON("", "", "", lang, "invalid_args", map[string]any{
 			"violations": []map[string]any{{"path": "resource_type|resource_id|method", "message": "resource_type, resource_id and method are required"}},
 		}), false, false
 	}
@@ -340,7 +344,7 @@ func (c *Core) runInvokeTool(ctx context.Context, agentID string, args map[strin
 		}
 		c.mu.Unlock()
 		sort.Strings(known)
-		return c.invokeErrJSON("", rt, method, "api_changed", map[string]any{
+		return c.invokeErrJSON("", rt, method, lang, "api_changed", map[string]any{
 			"message":       err.Error(),
 			"known_methods": known,
 		}), false, false
@@ -348,17 +352,17 @@ func (c *Core) runInvokeTool(ctx context.Context, agentID string, args map[strin
 	// Platform-side grant check.
 	ok, gerr := c.db.CheckGrant(ctx, agentID, rt, rid, method, me.RequiredScope)
 	if gerr != nil {
-		return c.invokeErrJSON(callID, rt, method, "internal", map[string]any{"message": gerr.Error()}), false, false
+		return c.invokeErrJSON(callID, rt, method, lang, "internal", map[string]any{"message": gerr.Error()}), false, false
 	}
 	if !ok {
-		return c.invokeErrJSON(callID, rt, method, "forbidden", map[string]any{
+		return c.invokeErrJSON(callID, rt, method, lang, "forbidden", map[string]any{
 			"message": "agent has no grant for this resource/method",
 		}), false, false
 	}
 	inv := store.Invocation{CallID: callID, AgentID: agentID, ServiceID: svcID, ResourceType: rt, ResourceID: rid,
 		Method: method, Args: reqArgs, Status: "pending"}
 	if err := c.db.CreateInvocation(ctx, inv); err != nil {
-		return c.invokeErrJSON(callID, rt, method, "internal", map[string]any{"message": err.Error()}), false, false
+		return c.invokeErrJSON(callID, rt, method, lang, "internal", map[string]any{"message": err.Error()}), false, false
 	}
 	// Synchronous verdict: wait for the resource service's ack(accepted), or
 	// its early rejection (invalid_args / forbidden / api_changed / ...). The
@@ -376,7 +380,7 @@ func (c *Core) runInvokeTool(ctx context.Context, agentID string, args map[strin
 		for k, v := range e.Details {
 			details[k] = v
 		}
-		return c.invokeErrJSON(callID, rt, method, e.Code, details), false, false
+		return c.invokeErrJSON(callID, rt, method, lang, e.Code, details), false, false
 	}
 	vb, _ := json.Marshal(map[string]any{
 		"call_id": callID, "accepted": true,
@@ -388,7 +392,7 @@ func (c *Core) runInvokeTool(ctx context.Context, agentID string, args map[strin
 // invokeErrJSON renders a failed invoke tool result. For validation/schema
 // errors it includes the method's description and params_schema so the model
 // can fix the call immediately.
-func (c *Core) invokeErrJSON(callID, rt, method, code string, details map[string]any) string {
+func (c *Core) invokeErrJSON(callID, rt, method, lang, code string, details map[string]any) string {
 	out := map[string]any{
 		"call_id": callID, "ok": false,
 		"error": map[string]any{"code": code, "message": details["message"], "details": details},
@@ -398,6 +402,7 @@ func (c *Core) invokeErrJSON(callID, rt, method, code string, details map[string
 			out["hint"] = map[string]any{
 				"method":        me.MethodID,
 				"description":   me.Description,
+				"descriptions":  me.Descriptions,
 				"params_schema": me.ParamsSchema,
 			}
 		}
@@ -434,6 +439,10 @@ type visibleResource struct {
 
 // listVisible returns resource types the agent has a grant for.
 func (c *Core) listVisible(ctx context.Context, agentID, filter string) []visibleResource {
+	lang := "en"
+	if a, aerr := c.db.GetAgent(ctx, agentID); aerr == nil {
+		lang = normalizeLang(a.Language)
+	}
 	grants, _ := c.db.ListGrants(ctx, agentID)
 	c.mu.Lock()
 	svcs := make([]arp.Manifest, 0, len(c.svc))
@@ -448,7 +457,8 @@ func (c *Core) listVisible(ctx context.Context, agentID, filter string) []visibl
 			continue
 		}
 		for _, m := range svcs {
-			for _, rt := range m.ResourceTypes {
+			lm := arp.LocalizeManifest(m, lang)
+			for _, rt := range lm.ResourceTypes {
 				if filter != "" && rt.Type != filter {
 					continue
 				}

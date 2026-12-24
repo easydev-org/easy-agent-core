@@ -21,11 +21,13 @@ type Service struct {
 	ServiceID        string
 	InterfaceVersion string
 	Description      string
+	Descriptions     L10n
 	resourceTypes    []*ResourceType
 	methods          map[string]map[string]*methodDef // resourceType -> method_id -> def
 	roles            map[string]map[string]Role       // resourceType -> role -> Role
 	provisions       map[string]func(*Ctx, ProvisionArgs) (ProvisionResult, *Error)
 	deprovisions     map[string]func(*Ctx, ProvisionArgs) *Error
+	messages         map[string]L10n // i18n catalog for handlers (ctx.T)
 }
 
 type methodDef struct {
@@ -43,8 +45,50 @@ type Ctx struct {
 	Resource  string
 	Method    string
 	Role      string
+	// Language is the agent's working language (zh/en) carried by the invoke;
+	// handlers use ctx.T(key, args...) through the SDK i18n catalog.
+	Language string
 	// Cancel is cancelled when core sends cancel or the deadline passes.
 	Cancel context.Context
+
+	catalog map[string]L10n // service-level message catalog (nil → English fallback)
+}
+
+// T returns the message for key localized to the invoke's Language, formatted
+// with args (fmt.Sprintf). The catalog is registered with Service.Messages;
+// when the key or the language is missing, fall back to the English entry or
+// the key itself.
+func (c *Ctx) T(key string, args ...any) string {
+	if c == nil {
+		return key
+	}
+	text := ""
+	if c.catalog != nil {
+		if m, ok := c.catalog[key]; ok {
+			text = m.Pick(c.Language)
+		}
+	}
+	if text == "" {
+		text = key
+	}
+	if len(args) > 0 {
+		return fmt.Sprintf(text, args...)
+	}
+	return text
+}
+
+// NewLocalizedError builds an ARP error whose message is localized through
+// ctx.T (key in the service catalog).
+func (c *Ctx) NewLocalizedError(code, key string, details map[string]any, args ...any) *Error {
+	return NewError(code, c.T(key, args...), details)
+}
+
+// Messages registers the service's i18n message catalog: key -> {lang: text}.
+// Resource handlers call ctx.T(key, args...) to get text in the caller's
+// language (zh/en). The catalog is optional; keys without an entry return as-is.
+func (s *Service) Messages(catalog map[string]L10n) *Service {
+	s.messages = catalog
+	return s
 }
 
 // Handler is a typed method handler.
@@ -169,7 +213,7 @@ func (s *Service) Manifest() Manifest {
 		}
 		rts = append(rts, cp)
 	}
-	return Manifest{ServiceID: s.ServiceID, InterfaceVersion: s.InterfaceVersion, Description: s.Description, ResourceTypes: rts}
+	return Manifest{ServiceID: s.ServiceID, InterfaceVersion: s.InterfaceVersion, Description: s.Description, Descriptions: s.Descriptions, ResourceTypes: rts}
 }
 
 // RoleStore remembers the role carried by each resource_id (set at provision
@@ -548,7 +592,7 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 	}()
 
 	hctx := &Ctx{Caller: *env.Caller, ServiceID: s.svc.ServiceID, CallID: env.CallID,
-		Resource: p.ResourceID, Method: p.Method, Role: role, Cancel: cctx}
+		Resource: p.ResourceID, Method: p.Method, Role: role, Language: normalizeLang(p.Language), Cancel: cctx, catalog: s.svc.messages}
 
 	// Run handler with panic recovery.
 	var result any

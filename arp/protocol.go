@@ -49,18 +49,20 @@ type Manifest struct {
 	ServiceID        string         `json:"service_id"`
 	InterfaceVersion string         `json:"interface_version"`
 	Description      string         `json:"description,omitempty"`
+	Descriptions     L10n           `json:"descriptions,omitempty"`
 	ResourceTypes    []ResourceType `json:"resource_types"`
 }
 
 // ResourceType describes one resource type.
 type ResourceType struct {
-	Type        string         `json:"type"`
-	Description string         `json:"description,omitempty"`
-	Stateful    bool           `json:"stateful,omitempty"`
-	Roles       map[string]Role `json:"roles,omitempty"`
-	Methods     []Method       `json:"methods"`
-	Events      []EventDecl    `json:"events,omitempty"`
-	UI          *UI            `json:"ui,omitempty"`
+	Type         string          `json:"type"`
+	Description  string          `json:"description,omitempty"`
+	Descriptions L10n            `json:"descriptions,omitempty"`
+	Stateful     bool            `json:"stateful,omitempty"`
+	Roles        map[string]Role `json:"roles,omitempty"`
+	Methods      []Method        `json:"methods"`
+	Events       []EventDecl     `json:"events,omitempty"`
+	UI           *UI             `json:"ui,omitempty"`
 	// ParentType is the parent resource type for child resources (e.g.
 	// github.branch has parent github.repo). Empty for top-level types.
 	ParentType string `json:"parent_type,omitempty"`
@@ -68,8 +70,9 @@ type ResourceType struct {
 
 // Role declares a resource-side role and its level (higher = more privileged).
 type Role struct {
-	Level       int    `json:"level"`
-	Description string `json:"description,omitempty"`
+	Level        int    `json:"level"`
+	Description  string `json:"description,omitempty"`
+	Descriptions L10n   `json:"descriptions,omitempty"`
 }
 
 // UI declares the optional UI bundle/cards for a resource type or method.
@@ -89,6 +92,7 @@ type UI struct {
 type Method struct {
 	MethodID      string         `json:"method_id"`
 	Description   string         `json:"description,omitempty"`
+	Descriptions  L10n           `json:"descriptions,omitempty"`
 	ParamsSchema  map[string]any `json:"params_schema"`
 	ResultSchema  map[string]any `json:"result_schema,omitempty"`
 	Effect        string         `json:"effect,omitempty"` // read|write|dangerous
@@ -114,6 +118,7 @@ func (s *Service) WithUI(rtType string, ui UI) *Service {
 type EventDecl struct {
 	EventType     string         `json:"event_type"`
 	Description   string         `json:"description,omitempty"`
+	Descriptions  L10n           `json:"descriptions,omitempty"`
 	PayloadSchema map[string]any `json:"payload_schema,omitempty"`
 }
 
@@ -122,6 +127,7 @@ type InvokePayload struct {
 	ResourceType   string          `json:"resource_type"`
 	ResourceID     string          `json:"resource_id"`
 	Method         string          `json:"method"`
+	Language       string          `json:"language,omitempty"` // agent working language for localized results
 	Args           json.RawMessage `json:"args"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	DeadlineMS     int             `json:"deadline_ms,omitempty"`
