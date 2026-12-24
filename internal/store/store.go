@@ -40,8 +40,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 func (s *Store) Close() { _ = s.db.Close() }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, schema)
-	return err
+	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+		return err
+	}
+	return s.ensureTipColumn(ctx)
 }
 
 const schema = `
@@ -52,6 +54,8 @@ CREATE TABLE IF NOT EXISTS agents (
   system_prompt TEXT NOT NULL DEFAULT '',
   online INTEGER NOT NULL DEFAULT 0,
   activity TEXT NOT NULL DEFAULT 'idle',
+  tip_id TEXT NOT NULL DEFAULT '',
+  context_limit INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -146,6 +150,7 @@ type Agent struct {
 	SystemPrompt  string
 	Online        bool
 	Activity      string
+	ContextLimit  int // model context window in tokens (0 = default 200k)
 	TurnOwner     string
 	TurnEpoch     int64
 	TurnExpiresAt *time.Time
@@ -166,8 +171,8 @@ var ErrNotFound = errors.New("not found")
 func (s *Store) GetAgent(ctx context.Context, id string) (Agent, error) {
 	var a Agent
 	var online int
-	err := s.db.QueryRowContext(ctx, `SELECT id,name,model,system_prompt,online,activity FROM agents WHERE id=?`, id).
-		Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity)
+	err := s.db.QueryRowContext(ctx, `SELECT id,name,model,system_prompt,online,activity,context_limit FROM agents WHERE id=?`, id).
+		Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity, &a.ContextLimit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, ErrNotFound
 	}
@@ -193,7 +198,7 @@ func (s *Store) SetActivity(ctx context.Context, id, activity string) error {
 }
 
 func (s *Store) AllAgents(ctx context.Context) ([]Agent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,model,system_prompt,online,activity FROM agents ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,model,system_prompt,online,activity,context_limit FROM agents ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +207,7 @@ func (s *Store) AllAgents(ctx context.Context) ([]Agent, error) {
 	for rows.Next() {
 		var a Agent
 		var online int
-		if err := rows.Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity); err != nil {
+		if err := rows.Scan(&a.ID, &a.Name, &a.Model, &a.SystemPrompt, &online, &a.Activity, &a.ContextLimit); err != nil {
 			return nil, err
 		}
 		a.Online = online != 0
@@ -216,55 +221,46 @@ func (s *Store) DeleteAgent(ctx context.Context, id string) error {
 	return err
 }
 
+// AppendMessage appends a new message at the agent's chain tip and advances the
+// tip. If m.PrevID is empty the current tip is used.
 func (s *Store) AppendMessage(ctx context.Context, m Message) (Message, error) {
 	if m.ID == "" {
 		m.ID = fmt.Sprintf("m_%d", time.Now().UnixNano())
 	}
-	if len(m.Content) == 0 {
-		m.Content = json.RawMessage(`{}`)
+	if m.PrevID == "" {
+		tip, err := s.AgentTip(ctx, m.AgentID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return m, err
+		}
+		m.PrevID = tip
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	inserted, created, err := s.InsertMessage(ctx, m)
 	if err != nil {
 		return m, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0)+1 FROM agent_messages WHERE agent_id=?`, m.AgentID).Scan(&m.Seq); err != nil {
-		return m, err
+	if created {
+		if err := s.AppendTip(ctx, m.AgentID, inserted.ID); err != nil {
+			return inserted, err
+		}
 	}
-	if m.PrevID == "" && m.Seq > 1 {
-		_ = tx.QueryRowContext(ctx, `SELECT id FROM agent_messages WHERE agent_id=? AND seq=?`, m.AgentID, m.Seq-1).Scan(&m.PrevID)
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO agent_messages(id,agent_id,seq,prev_id,role,content) VALUES(?,?,?,?,?,?)`,
-		m.ID, m.AgentID, m.Seq, m.PrevID, m.Role, string(m.Content)); err != nil {
-		return m, err
-	}
-	return m, tx.Commit()
+	return inserted, nil
 }
 
+// Messages returns the agent's current visible chain (oldest-first, up to
+// limit). Undone/forked-away rows are not reachable from the tip and are
+// therefore not returned.
 func (s *Store) Messages(ctx context.Context, agentID string, limit int) ([]Message, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,agent_id,seq,prev_id,role,content FROM agent_messages WHERE agent_id=? ORDER BY seq DESC LIMIT ?`, agentID, limit)
+	tip, err := s.AgentTip(ctx, agentID)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return []Message{}, nil
+		}
 		return nil, err
 	}
-	defer rows.Close()
-	var rev []Message
-	for rows.Next() {
-		var m Message
-		var content string
-		if err := rows.Scan(&m.ID, &m.AgentID, &m.Seq, &m.PrevID, &m.Role, &content); err != nil {
-			return nil, err
-		}
-		m.Content = json.RawMessage(content)
-		rev = append(rev, m)
-	}
-	out := make([]Message, len(rev))
-	for i := range rev {
-		out[len(rev)-1-i] = rev[i]
-	}
-	return out, rows.Err()
+	return s.Chain(ctx, agentID, tip, limit, "")
 }
 
 func (s *Store) SetPlan(ctx context.Context, agentID string, plan json.RawMessage) error {
@@ -601,7 +597,6 @@ func (s *Store) ListFiles(ctx context.Context) ([]FileMeta, error) {
 	return out, rows.Err()
 }
 
-
 // ResourceRequest is an agent's ask for a resource, decided by an admin.
 type ResourceRequest struct {
 	ID           string `json:"id"`
@@ -694,4 +689,26 @@ func (s *Store) SetResourceRequestStatus(ctx context.Context, id, status, decide
 	_, err := s.db.ExecContext(ctx, `UPDATE resource_requests SET status=?, decided_by=COALESCE(?,decided_by), decided_at=CURRENT_TIMESTAMP, result=COALESCE(?,result), error=? , updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 		status, dec, res, er, id)
 	return err
+}
+
+// SetContextLimit sets the agent's model context window (tokens).
+func (s *Store) SetContextLimit(ctx context.Context, agentID string, limit int) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE agents SET context_limit=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, limit, agentID)
+	return err
+}
+
+// CreateFork creates a new agent that starts at forkTip (sharing the parent's
+// message chain prefix; O(1), messages are never copied).
+func (s *Store) CreateFork(ctx context.Context, id, name, model, prompt string, online bool, contextLimit int, forkTip string) (Agent, error) {
+	a, err := s.CreateAgent(ctx, id, name, model, prompt, online)
+	if err != nil {
+		return a, err
+	}
+	if contextLimit > 0 {
+		_ = s.SetContextLimit(ctx, id, contextLimit)
+	}
+	if err := s.SetTip(ctx, id, forkTip); err != nil {
+		return a, err
+	}
+	return s.GetAgent(ctx, id)
 }

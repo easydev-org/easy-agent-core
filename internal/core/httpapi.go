@@ -1,10 +1,10 @@
 package core
 
 import (
-	"os"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -105,6 +105,7 @@ func (c *Core) handleAgents(w http.ResponseWriter, r *http.Request) {
 			Model        string `json:"model"`
 			SystemPrompt string `json:"system_prompt"`
 			Online       bool   `json:"online"`
+			ContextLimit int    `json:"context_limit"`
 		}
 		if err := decode(r, &req); err != nil || req.ID == "" {
 			writeJSON(w, 400, map[string]any{"error": "id is required"})
@@ -117,6 +118,10 @@ func (c *Core) handleAgents(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
+		}
+		if req.ContextLimit > 0 {
+			_ = c.db.SetContextLimit(ctx, req.ID, req.ContextLimit)
+			a, _ = c.db.GetAgent(ctx, req.ID)
 		}
 		writeJSON(w, 200, a)
 	default:
@@ -171,12 +176,133 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 		a, _ := c.db.GetAgent(ctx, id)
 		writeJSON(w, 200, a)
 	case "messages":
-		msgs, err := c.db.Messages(ctx, id, 200)
+		msgs, err := c.db.Messages(ctx, id, 0)
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
 		writeJSON(w, 200, msgs)
+	case "chain":
+		// Full visible chain (same as messages, no limit) plus the tip id.
+		tip, _ := c.db.AgentTip(ctx, id)
+		msgs, err := c.db.Chain(ctx, id, tip, 0, "")
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"tip_id": tip, "messages": msgs})
+	case "undo":
+		// Withdraw: move the chain tip back to message_id's parent (or the given
+		// message_id becomes the tip when before=false). No message is deleted.
+		var req struct {
+			MessageID string `json:"message_id"`
+			At        string `json:"at"` // keep messages up to and including this id (alias for message_id)
+		}
+		_ = decode(r, &req)
+		target := req.MessageID
+		if target == "" {
+			target = req.At
+		}
+		tip, err := c.db.AgentTip(ctx, id)
+		if err != nil {
+			writeJSON(w, 404, map[string]any{"error": "agent not found"})
+			return
+		}
+		newTip := ""
+		if target != "" {
+			m, err := c.db.GetMessage(ctx, id, target)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+			if m == nil {
+				writeJSON(w, 404, map[string]any{"error": "message not found"})
+				return
+			}
+			if tip != "" {
+				inChain, err := c.db.IsInChain(ctx, id, tip, target)
+				if err != nil {
+					writeJSON(w, 500, map[string]any{"error": err.Error()})
+					return
+				}
+				if !inChain {
+					writeJSON(w, 409, map[string]any{"error": "message not in this agent chain"})
+					return
+				}
+			}
+			newTip = m.PrevID
+		}
+		if err := c.db.SetTip(ctx, id, newTip); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "tip_id": newTip})
+	case "fork":
+		// O(1) fork: a new agent sharing this agent's chain at the fork point
+		// (messages are never copied). Default fork point = ForkBase(tip) so a
+		// pending user prompt is not inherited; message_id forks exactly there.
+		var req struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Model        string `json:"model"`
+			SystemPrompt string `json:"system_prompt"`
+			Online       bool   `json:"online"`
+			MessageID    string `json:"message_id"`
+		}
+		if err := decode(r, &req); err != nil || req.ID == "" {
+			writeJSON(w, 400, map[string]any{"error": "id is required"})
+			return
+		}
+		parent, err := c.db.GetAgent(ctx, id)
+		if err != nil {
+			writeJSON(w, 404, map[string]any{"error": "agent not found"})
+			return
+		}
+		tip, err := c.db.AgentTip(ctx, id)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		forkTip := tip
+		if req.MessageID != "" {
+			m, err := c.db.GetMessage(ctx, id, req.MessageID)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+			if m == nil {
+				writeJSON(w, 404, map[string]any{"error": "fork message not found"})
+				return
+			}
+			forkTip = req.MessageID
+		} else {
+			forkTip, err = c.db.ForkBase(ctx, id, tip)
+			if err != nil {
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
+		}
+		if req.Model == "" {
+			req.Model = parent.Model
+		}
+		if req.SystemPrompt == "" {
+			req.SystemPrompt = parent.SystemPrompt
+		}
+		a, err := c.db.CreateFork(ctx, req.ID, req.Name, req.Model, req.SystemPrompt, req.Online, parent.ContextLimit, forkTip)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"agent": a, "tip_id": forkTip, "forked_from": id})
+	case "compact":
+		// Manual compaction: fold the older chain into a checkpoint now.
+		if ok, err := c.CompactSession(ctx, id, "manual"); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		} else {
+			tip, _ := c.db.AgentTip(ctx, id)
+			writeJSON(w, 200, map[string]any{"ok": true, "compacted": ok, "tip_id": tip})
+		}
 	case "inbox":
 		n, err := c.q.Pending(ctx, id)
 		if err != nil {
@@ -277,10 +403,8 @@ func (c *Core) handleGrants(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-
 var _ = strconv.Itoa
 var _ = time.Now
-
 
 // handleInvocation: GET /v1/invocations/{call_id} -> invocation + UI hint from
 // the manifest of the serving resource service (card template/data for iframe).

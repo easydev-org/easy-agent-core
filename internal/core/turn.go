@@ -148,11 +148,11 @@ func checkStep(step, reportWithin int, calls []llm.ToolCall, text string) checkR
 // turn runs model steps until report / ask / invoke / budget.
 // It returns the end reason (see end* constants).
 func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) (string, error) {
-	msgs, err := c.db.Messages(ctx, agent.ID, 200)
+	msgs, err := c.db.Messages(ctx, agent.ID, 0)
 	if err != nil {
 		return endError, err
 	}
-	history := chainToLLM(msgs)
+	history := rebuildChain(msgs)
 	for _, it := range items {
 		m, err := c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "user", Content: it.Body})
 		if err == nil {
@@ -192,26 +192,62 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		if step+1 >= reportWithin {
 			req.ToolChoice = "report"
 		}
-		stream, err := c.llm.RetryingStream(ctx, req, llm.RetryPolicy{MaxRetries: 2}, func(attempt int, delay time.Duration, err error) {
-			slog.Warn("llm retry", "agent", agent.ID, "attempt", attempt, "delay", delay, "err", err)
-		})
-		if err != nil {
-			return endError, err
-		}
+		// Context-budget compaction (legacy semantics):
+		//  1. PROACTIVE: before each model step, if the estimated context
+		//     (messages + system prompt + tool schemas) is at/above the
+		//     effective threshold (min(window*0.9, force 900k)), fold first.
+		//  2. PASSIVE: if the provider reports a context-overflow error, compact
+		//     and retry the SAME step once.
+		overflowRetried := false
 		var text strings.Builder
 		var calls []llm.ToolCall
 		var stepErr error
-		for ev := range stream {
-			switch ev.Type {
-			case llm.EventTextDelta, llm.EventReasoningDelta:
-				text.WriteString(ev.Text)
-			case llm.EventToolCall:
-				if ev.ToolCall != nil {
-					calls = append(calls, *ev.ToolCall)
+		for {
+			if budget, reason := compactThreshold(agent.ContextLimit, 0, DefaultForceCompactTokens); budget > 0 {
+				est := EstimateMessages(history) + EstimateTokens(req.System) + EstimateToolSchema(tools)
+				if est >= budget {
+					if ok, cerr := c.CompactSession(ctx, agent.ID, reason); cerr == nil && ok {
+						if msgs, merr := c.db.Messages(ctx, agent.ID, 0); merr == nil {
+							history = rebuildChain(msgs)
+							req.Messages = history
+							slog.Info("compacted", "agent", agent.ID, "reason", reason, "estimated_tokens", est)
+						}
+					}
 				}
-			case llm.EventError:
-				stepErr = ev.Err
 			}
+			stream, err := c.llm.RetryingStream(ctx, req, llm.RetryPolicy{MaxRetries: 2}, func(attempt int, delay time.Duration, err error) {
+				slog.Warn("llm retry", "agent", agent.ID, "attempt", attempt, "delay", delay, "err", err)
+			})
+			if err != nil {
+				return endError, err
+			}
+			text.Reset()
+			calls = nil
+			stepErr = nil
+			for ev := range stream {
+				switch ev.Type {
+				case llm.EventTextDelta, llm.EventReasoningDelta:
+					text.WriteString(ev.Text)
+				case llm.EventToolCall:
+					if ev.ToolCall != nil {
+						calls = append(calls, *ev.ToolCall)
+					}
+				case llm.EventError:
+					stepErr = ev.Err
+				}
+			}
+			if stepErr != nil && !overflowRetried && llm.IsContextOverflowError(stepErr) {
+				overflowRetried = true
+				if ok, cerr := c.CompactSession(ctx, agent.ID, "overflow"); cerr == nil && ok {
+					if msgs, merr := c.db.Messages(ctx, agent.ID, 0); merr == nil {
+						history = rebuildChain(msgs)
+						req.Messages = history
+						slog.Info("compacted", "agent", agent.ID, "reason", "overflow")
+						continue // retry this step once with the folded history
+					}
+				}
+			}
+			break
 		}
 		if stepErr != nil {
 			return endError, stepErr
@@ -238,15 +274,14 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			// validation error) are persisted so the next turn — when the real
 			// async result arrives as a user message — sees the proper
 			// assistant(tool_call) → tool(result) pair in its context.
-			if tc.Name == "invoke" {
-				ab, _ := json.Marshal(map[string]any{"text": text.String(), "tool_calls": []map[string]any{{"id": tc.ID, "name": tc.Name, "args": tc.Args}}})
-				_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: ab})
-			}
+			// Persist every assistant step (text + tool_calls) and every tool
+			// result on the chain, so the next turn (and a fork/undo) rebuilds
+			// the proper assistant(tool_call) → tool(result) structure.
+			ab, _ := json.Marshal(map[string]any{"text": text.String(), "tool_calls": []map[string]any{{"id": tc.ID, "name": tc.Name, "args": tc.Args}}})
+			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: ab})
 			result, out, img := c.runTool(ctx, agent.ID, tc)
-			if tc.Name == "invoke" {
-				tb, _ := json.Marshal(map[string]any{"tool_call_id": tc.ID, "name": tc.Name, "content": result})
-				_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "tool", Content: tb})
-			}
+			tb, _ := json.Marshal(map[string]any{"tool_call_id": tc.ID, "name": tc.Name, "content": result})
+			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "tool", Content: tb})
 			tm := llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Name: tc.Name, Content: result}
 			if img != nil {
 				tm.Images = []llm.ImagePart{*img}
