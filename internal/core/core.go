@@ -15,9 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/easydev-org/easy-agent-core/arp"
 	"github.com/easydev-org/easy-agent-core/internal/llm"
 	"github.com/easydev-org/easy-agent-core/internal/mq"
-	"github.com/easydev-org/easy-agent-core/arp"
 	"github.com/easydev-org/easy-agent-core/internal/store"
 )
 
@@ -38,10 +38,10 @@ type Config struct {
 
 // Core is the agent runtime.
 type Core struct {
-	cfg    Config
-	db     *store.Store
-	q      mq.Queue
-	llm    *llm.Client
+	cfg Config
+	db  *store.Store
+	q   mq.Queue
+	llm *llm.Client
 
 	mu      sync.Mutex
 	running map[string]bool // agents with a local turn goroutine
@@ -294,41 +294,106 @@ func (c *Core) runResourceTool(ctx context.Context, agentID string, args map[str
 	return "unknown resource action " + action + " (use list|get|status|request|release)", false, false
 }
 
-// runInvokeTool is the standalone `invoke` tool: async resource call that ends the turn.
+// runInvokeTool is the standalone `invoke` tool: async resource call whose
+// tool result is the SYNCHRONOUS verdict from the resource service — either
+// ack(accepted) (the call is being processed; the real result arrives later as
+// a message and ends the turn), or an error (invalid_args / forbidden /
+// api_changed / unknown method) with the method's params_schema as a hint so
+// the model can correct the call in the SAME turn.
 func (c *Core) runInvokeTool(ctx context.Context, agentID string, args map[string]any) (string, bool, bool) {
 	rt, _ := args["resource_type"].(string)
 	rid, _ := args["resource_id"].(string)
 	method, _ := args["method"].(string)
 	if rt == "" || rid == "" || method == "" {
-		return "invoke rejected: resource_type, resource_id and method are required", false, false
+		return c.invokeErrJSON("", "", "", "invalid_args", map[string]any{
+			"violations": []map[string]any{{"path": "resource_type|resource_id|method", "message": "resource_type, resource_id and method are required"}},
+		}), false, false
 	}
 	reqArgs, _ := json.Marshal(args["args"])
 	if string(reqArgs) == "null" {
 		reqArgs = []byte("{}")
 	}
 	callID := fmt.Sprintf("call_%d", time.Now().UnixNano())
-	svcID, manifest, me, err := c.resolveMethod(rt, method)
+	svcID, _, me, err := c.resolveMethod(rt, method)
 	if err != nil {
-		return "invoke rejected: " + err.Error(), false, false
+		// Hint: list the methods this resource type actually provides.
+		var known []string
+		c.mu.Lock()
+		for _, m := range c.svc {
+			for _, r := range m.ResourceTypes {
+				if r.Type == rt {
+					for _, x := range r.Methods {
+						known = append(known, x.MethodID)
+					}
+				}
+			}
+		}
+		c.mu.Unlock()
+		sort.Strings(known)
+		return c.invokeErrJSON("", rt, method, "api_changed", map[string]any{
+			"message":       err.Error(),
+			"known_methods": known,
+		}), false, false
 	}
 	// Platform-side grant check.
 	ok, gerr := c.db.CheckGrant(ctx, agentID, rt, rid, method, me.RequiredScope)
 	if gerr != nil {
-		return "invoke rejected: " + gerr.Error(), false, false
+		return c.invokeErrJSON(callID, rt, method, "internal", map[string]any{"message": gerr.Error()}), false, false
 	}
 	if !ok {
-		return "invoke rejected: forbidden (agent has no grant for this resource/method)", false, false
+		return c.invokeErrJSON(callID, rt, method, "forbidden", map[string]any{
+			"message": "agent has no grant for this resource/method",
+		}), false, false
 	}
 	inv := store.Invocation{CallID: callID, AgentID: agentID, ServiceID: svcID, ResourceType: rt, ResourceID: rid,
 		Method: method, Args: reqArgs, Status: "pending"}
 	if err := c.db.CreateInvocation(ctx, inv); err != nil {
-		return "invoke failed: " + err.Error(), false, false
+		return c.invokeErrJSON(callID, rt, method, "internal", map[string]any{"message": err.Error()}), false, false
 	}
-	_ = manifest
-	// ARP over NATS: fire-and-forget; the turn ends immediately and the
-	// result arrives later on agent.res.<svc>.result.
-	go c.sendInvokeARP(svcID, inv)
-	return fmt.Sprintf("accepted: call_id=%s (result will arrive as a message)", callID), true, true
+	// Synchronous verdict: wait for the resource service's ack(accepted), or
+	// its early rejection (invalid_args / forbidden / api_changed / ...). The
+	// verdict is the invoke tool's tool result. Only an accepted call ends the
+	// turn; the real result later arrives as a resource/result message.
+	verdict, accepted := c.sendInvokeARP(svcID, inv)
+	if !accepted {
+		var e *arp.Error
+		if verdict.Error != nil {
+			e = verdict.Error
+		} else {
+			e = arp.NewError(arp.ErrUnavailable, "invoke failed", nil)
+		}
+		details := map[string]any{"message": e.Message}
+		for k, v := range e.Details {
+			details[k] = v
+		}
+		return c.invokeErrJSON(callID, rt, method, e.Code, details), false, false
+	}
+	vb, _ := json.Marshal(map[string]any{
+		"call_id": callID, "accepted": true,
+		"note": "invoke accepted by the resource service (arguments validated). The real result will arrive later as a new resource/result message; end your turn now.",
+	})
+	return string(vb), true, true
+}
+
+// invokeErrJSON renders a failed invoke tool result. For validation/schema
+// errors it includes the method's description and params_schema so the model
+// can fix the call immediately.
+func (c *Core) invokeErrJSON(callID, rt, method, code string, details map[string]any) string {
+	out := map[string]any{
+		"call_id": callID, "ok": false,
+		"error": map[string]any{"code": code, "message": details["message"], "details": details},
+	}
+	if rt != "" && method != "" {
+		if _, _, me, err := c.resolveMethod(rt, method); err == nil {
+			out["hint"] = map[string]any{
+				"method":        me.MethodID,
+				"description":   me.Description,
+				"params_schema": me.ParamsSchema,
+			}
+		}
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
 }
 
 func (c *Core) resolveMethod(rt, method string) (string, arp.Manifest, arp.Method, error) {
@@ -350,10 +415,10 @@ func (c *Core) resolveMethod(rt, method string) (string, arp.Manifest, arp.Metho
 }
 
 type visibleResource struct {
-	ResourceType string            `json:"resource_type"`
-	ResourceID   string            `json:"resource_id"`
-	Description  string            `json:"description,omitempty"`
-	Granted      bool              `json:"granted"`
+	ResourceType string       `json:"resource_type"`
+	ResourceID   string       `json:"resource_id"`
+	Description  string       `json:"description,omitempty"`
+	Granted      bool         `json:"granted"`
 	Methods      []arp.Method `json:"methods,omitempty"`
 }
 

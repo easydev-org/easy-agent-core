@@ -19,11 +19,12 @@ import (
 
 // arpBridge wires the core to resource services over NATS per ARP v1.
 type arpBridge struct {
-	core *Core
-	nc   *nats.Conn
-	js   jetstream.JetStream
-	mu   sync.Mutex
-	seen map[string]bool // event dedup (bounded-ish; v1 prototype)
+	core    *Core
+	nc      *nats.Conn
+	js      jetstream.JetStream
+	mu      sync.Mutex
+	seen    map[string]bool                   // event dedup (bounded-ish; v1 prototype)
+	verdict map[string]chan arp.ResultPayload // waiting invoke tool call for ack/early result
 }
 
 func (c *Core) startARP(ctx context.Context) error {
@@ -45,17 +46,31 @@ func (c *Core) startARP(ctx context.Context) error {
 			return fmt.Errorf("arp core stream %s: %w", cfg.Name, err)
 		}
 	}
-	b := &arpBridge{core: c, nc: nc, js: js, seen: map[string]bool{}}
+	b := &arpBridge{core: c, nc: nc, js: js, seen: map[string]bool{}, verdict: map[string]chan arp.ResultPayload{}}
 	c.arp = b
 	// Durable consumer for all results (ack/progress/result).
 	cons, err := js.CreateOrUpdateConsumer(ctx, "RES_RESULT", jetstream.ConsumerConfig{
-		Durable: "core", FilterSubject: "agent.res.*.result", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+		Durable: "core-results", FilterSubject: "agent.res.*.result", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+		DeliverPolicy: jetstream.DeliverNewPolicy,
 	})
 	if err != nil {
 		return err
 	}
 	if _, err := cons.Consume(func(m jetstream.Msg) {
 		b.handleResult(m.Data())
+		_ = m.Ack()
+	}); err != nil {
+		return err
+	}
+	ackCons, err := js.CreateOrUpdateConsumer(ctx, "RES_RESULT", jetstream.ConsumerConfig{
+		Durable: "core-acks", FilterSubject: "agent.res.*.ack", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+		DeliverPolicy: jetstream.DeliverNewPolicy,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := ackCons.Consume(func(m jetstream.Msg) {
+		b.handleAck(m.Data())
 		_ = m.Ack()
 	}); err != nil {
 		return err
@@ -122,6 +137,29 @@ func (b *arpBridge) handleManifest(data []byte) {
 	slog.Info("arp manifest registered", "service", m.ServiceID, "version", m.InterfaceVersion, "types", len(m.ResourceTypes))
 }
 
+func (b *arpBridge) handleAck(data []byte) {
+	var env arp.Envelope
+	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeAck || env.CallID == "" {
+		return
+	}
+	var p arp.AckPayload
+	if json.Unmarshal(env.Payload, &p) != nil {
+		return
+	}
+	if !p.Accepted {
+		v := arp.ResultPayload{OK: false, Error: p.Error}
+		if v.Error == nil {
+			v.Error = arp.NewError(arp.ErrInvalidArgs, "invoke rejected by resource service", nil)
+		}
+		b.deliverVerdict(env.CallID, v)
+		return
+	}
+	// accepted: return the ack to the waiting invoke tool call, keep the
+	// invocation in accepted state; the real result still arrives as a message.
+	b.deliverVerdict(env.CallID, arp.ResultPayload{OK: true,
+		Result: json.RawMessage(`{"accepted":true,"call_id":"` + env.CallID + `","note":"invoke accepted by resource service; the real result will arrive later as a message"}`)})
+}
+
 func (b *arpBridge) handleResult(data []byte) {
 	var env arp.Envelope
 	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeResult || env.CallID == "" {
@@ -129,6 +167,16 @@ func (b *arpBridge) handleResult(data []byte) {
 	}
 	var p arp.ResultPayload
 	if json.Unmarshal(env.Payload, &p) != nil {
+		return
+	}
+	// Early rejection (invalid_args, forbidden, api_changed, ...) for a call
+	// whose invoke tool is still waiting: that error is the synchronous tool
+	// result; do NOT also enqueue it as an inbox message.
+	if !p.OK && b.deliverVerdict(env.CallID, p) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		errJSON, _ := json.Marshal(p.Error)
+		_, _ = b.core.db.FinishInvocation(ctx, env.CallID, "failed", nil, errJSON)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -237,8 +285,13 @@ func (b *arpBridge) handleEvent(data []byte) {
 	}
 }
 
-// sendInvokeARP publishes an Invoke envelope to NATS.
-func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) {
+// sendInvokeARP publishes an Invoke envelope to NATS and WAITS synchronously
+// for the resource service's verdict: an ack (accepted), or an early
+// result/error (invalid_args, forbidden, api_changed, unknown resource/method,
+// ...). The verdict becomes the invoke tool's tool result; only after "accepted"
+// does the turn end and the real result arrive later as a resource/result
+// message.
+func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) (arp.ResultPayload, bool) {
 	var args map[string]any
 	_ = json.Unmarshal(inv.Args, &args)
 	payload := arp.InvokePayload{
@@ -256,16 +309,49 @@ func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if c.arp == nil {
-		_ = c.failInvocation(inv, "arp bridge not started")
-		return
+		return arp.ResultPayload{OK: false, Error: arp.NewError(arp.ErrUnavailable, "arp bridge not started", nil)}, false
 	}
+	verdictCh := make(chan arp.ResultPayload, 1)
+	c.arp.mu.Lock()
+	c.arp.verdict[inv.CallID] = verdictCh
+	c.arp.mu.Unlock()
+	defer func() {
+		c.arp.mu.Lock()
+		delete(c.arp.verdict, inv.CallID)
+		c.arp.mu.Unlock()
+	}()
 	if _, err := c.arp.js.PublishMsg(ctx, msg); err != nil {
 		slog.Error("arp publish invoke", "call", inv.CallID, "err", err)
-		_ = c.failInvocation(inv, "publish invoke failed: "+err.Error())
-		return
+		return arp.ResultPayload{OK: false, Error: arp.NewError(arp.ErrUnavailable, "publish invoke failed: "+err.Error(), nil)}, false
 	}
 	_ = nc.FlushTimeout(2 * time.Second)
+	var v arp.ResultPayload
+	select {
+	case v = <-verdictCh:
+	case <-time.After(15 * time.Second):
+		return arp.ResultPayload{OK: false, Error: arp.NewError(arp.ErrTimeout, "resource service did not acknowledge the invoke (no ack/result within 15s); the call may still be executing", nil)}, false
+	}
+	if !v.OK {
+		// synchronous rejection (invalid_args / forbidden / api_changed / ...):
+		// the invocation ends here and the error is the tool result.
+		return v, false
+	}
 	_, _ = c.db.MarkInvocationStatus(context.Background(), inv.CallID, "pending", "accepted")
+	return v, true
+}
+
+func (b *arpBridge) deliverVerdict(callID string, v arp.ResultPayload) bool {
+	b.mu.Lock()
+	ch := b.verdict[callID]
+	b.mu.Unlock()
+	if ch == nil {
+		return false
+	}
+	select {
+	case ch <- v:
+	default:
+	}
+	return true
 }
 
 func (c *Core) noteAPIChanged(serviceID string) {
@@ -294,7 +380,6 @@ func (c *Core) failInvocation(inv store.Invocation, msg string) error {
 	return c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
 		Body: body, CallID: inv.CallID, DedupKey: "result:" + inv.CallID})
 }
-
 
 // eventGrantMatches: exact match, wildcard, scoped grant of the same resource
 // (github.repo/o/r#scope matches base event), or parent repo grant for a child

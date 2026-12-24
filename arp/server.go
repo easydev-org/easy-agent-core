@@ -29,10 +29,10 @@ type Service struct {
 }
 
 type methodDef struct {
-	decl      Method
-	argType   string // go type name for error messages
-	validate  func(json.RawMessage) []Violation
-	handler   func(ctx *Ctx, args json.RawMessage) (any, *Error)
+	decl     Method
+	argType  string // go type name for error messages
+	validate func(json.RawMessage) []Violation
+	handler  func(ctx *Ctx, args json.RawMessage) (any, *Error)
 }
 
 // Ctx is passed to method handlers.
@@ -109,7 +109,7 @@ func TypedMethod[T any](s *Service, rtType string, decl Method, h Handler[T]) *S
 	}
 	rt.Methods = append(rt.Methods, decl)
 	s.methods[rtType][decl.MethodID] = &methodDef{
-		decl: decl,
+		decl:    decl,
 		argType: typeName[T](),
 		validate: func(raw json.RawMessage) []Violation {
 			return ValidateSchema(schema, raw)
@@ -214,15 +214,15 @@ func (m *MemoryRoleStore) Delete(rt, rid string) {
 
 // Options configure a running service.
 type Options struct {
-	NATSURL      string
-	FilesURL     string // public file service base URL (for FileClient)
-	RoleStore    RoleStore // roles remembered per resource_id (provision writes them)
-	Idempotency  IdempotencyStore
-	MaxPayload   int
-	Concurrency  int
-	Log          *slog.Logger
-	AutoAck      bool // send ack(accepted) before running every handler
-	NATSConn     *nats.Conn // reuse an existing (embedded) connection
+	NATSURL     string
+	FilesURL    string    // public file service base URL (for FileClient)
+	RoleStore   RoleStore // roles remembered per resource_id (provision writes them)
+	Idempotency IdempotencyStore
+	MaxPayload  int
+	Concurrency int
+	Log         *slog.Logger
+	AutoAck     bool       // send ack(accepted) before running every handler
+	NATSConn    *nats.Conn // reuse an existing (embedded) connection
 }
 
 // IdempotencyStore remembers finished results per idempotency_key.
@@ -269,19 +269,19 @@ func (m *memIdempotency) Put(key string, result json.RawMessage) {
 // Server is the running ARP service: connects to NATS, publishes the manifest,
 // consumes invoke/cancel and emits ack/progress/result/event.
 type Server struct {
-	svc  *Service
-	opt  Options
-	nc   *nats.Conn
-	js   jetstream.JetStream
+	svc   *Service
+	opt   Options
+	nc    *nats.Conn
+	js    jetstream.JetStream
 	ownNC bool
-	log  *slog.Logger
+	log   *slog.Logger
 
-	mu     sync.Mutex
+	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
-	wg     sync.WaitGroup
+	wg      sync.WaitGroup
 
 	// local mode (tests / rsdktest): no NATS; outputs go to localOut.
-	local   bool
+	local    bool
 	localOut func(kind string, env Envelope, payload any)
 }
 
@@ -524,9 +524,10 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 		return
 	}
 
-	if s.opt.AutoAck {
-		_ = s.sendAck(env, AckPayload{Accepted: true})
-	}
+	// Always acknowledge after argument validation and role check: the ack
+	// ("accepted, processing") is the synchronous verdict the caller's invoke
+	// tool receives; the real result follows later as a separate message.
+	_ = s.sendAck(env, AckPayload{Accepted: true})
 
 	// 3. build handler context with timeout/cancel.
 	cctx := context.Background()
@@ -848,9 +849,6 @@ func newID() string {
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
-
-
-
 
 // DispatchProvision runs a provision handler locally (tests).
 func (s *Server) DispatchProvision(a ProvisionArgs) ProvisionResult {

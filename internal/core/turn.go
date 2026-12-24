@@ -234,7 +234,19 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		endReason := ""
 		var toolResults []llm.Message
 		for _, tc := range calls {
+			// The invoke tool call and its synchronous tool result (ack or
+			// validation error) are persisted so the next turn — when the real
+			// async result arrives as a user message — sees the proper
+			// assistant(tool_call) → tool(result) pair in its context.
+			if tc.Name == "invoke" {
+				ab, _ := json.Marshal(map[string]any{"text": text.String(), "tool_calls": []map[string]any{{"id": tc.ID, "name": tc.Name, "args": tc.Args}}})
+				_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: ab})
+			}
 			result, out, img := c.runTool(ctx, agent.ID, tc)
+			if tc.Name == "invoke" {
+				tb, _ := json.Marshal(map[string]any{"tool_call_id": tc.ID, "name": tc.Name, "content": result})
+				_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "tool", Content: tb})
+			}
 			tm := llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Name: tc.Name, Content: result}
 			if img != nil {
 				tm.Images = []llm.ImagePart{*img}
@@ -281,7 +293,7 @@ func formatInboxMessage(it mq.Message, id string) string {
 func systemPrompt(agent store.Agent, reportWithin int) string {
 	p := fmt.Sprintf("You are an agent on the easy-agent platform. You have exactly six tools: todo, report, resource, invoke, image_read, ask.\n"+
 		"Use todo(action=get|set, todos=[{content,status,priority}]) to manage your todo list (action=set replaces the whole list).\n"+
-		"Use resource(list|get) to discover resources and their methods. Use the invoke tool to call a method: invoke is asynchronous — after submitting it your turn ends immediately and the result arrives later as a message.\n"+
+		"Use resource(list|get) to discover resources and their methods. Use the invoke tool to call a method: its tool result is the resource service's SYNCHRONOUS verdict — either an ack (accepted; the call is running) or an error (invalid arguments/forbidden/unknown method, with params_schema in `hint`: fix the call and retry in the same turn). After an accepted invoke your turn ends immediately; the real result arrives later as a new message.\n"+
 		"Use image_read(file_code) to attach an image from the file service to the conversation.\n"+
 		"Use ask(question) to ask the user something when you need information; the answer arrives as a new message.\n"+
 		"Use report(content, status) to deliver the final answer. report is the ONLY way to finish: plain text without a tool call is rejected, and you must report within %d steps of the current question. Only report puts you into idle.\n", reportWithin)
@@ -309,8 +321,27 @@ func chainToLLM(msgs []store.Message) []llm.Message {
 				}
 			}
 			out = append(out, lm)
+		case "tool":
+			cid, _ := c["tool_call_id"].(string)
+			name, _ := c["name"].(string)
+			content, _ := c["content"].(string)
+			if content == "" {
+				content = string(m.Content)
+			}
+			out = append(out, llm.Message{Role: llm.RoleTool, ToolCallID: cid, Name: name, Content: content})
 		case "assistant":
 			text, _ := c["text"].(string)
+			var tcs []llm.ToolCall
+			if raw, ok := c["tool_calls"].([]any); ok {
+				for _, rt := range raw {
+					if rm, ok := rt.(map[string]any); ok {
+						id, _ := rm["id"].(string)
+						name, _ := rm["name"].(string)
+						args, _ := rm["args"].(string)
+						tcs = append(tcs, llm.ToolCall{ID: id, Name: name, Args: args})
+					}
+				}
+			}
 			if text == "" {
 				// report/question bodies are shown as assistant text in context
 				if c["content"] != nil {
@@ -345,8 +376,8 @@ func chainToLLM(msgs []store.Message) []llm.Message {
 					}
 				}
 			}
-			if text != "" {
-				out = append(out, llm.Message{Role: llm.RoleAssistant, Content: text})
+			if text != "" || len(tcs) > 0 {
+				out = append(out, llm.Message{Role: llm.RoleAssistant, Content: text, ToolCalls: tcs})
 			}
 		}
 	}
