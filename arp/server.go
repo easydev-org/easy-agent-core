@@ -436,7 +436,7 @@ func (s *Server) Run(ctx context.Context) error {
 // PublishManifest publishes the current manifest to agent.res.<sid>.manifest.
 func (s *Server) PublishManifest(ctx context.Context) error {
 	pay, _ := json.Marshal(s.svc.Manifest())
-	env := Envelope{Protocol: Version, Type: TypeManifest, MsgID: newID(), TS: nowRFC3339(), ServiceID: s.svc.ServiceID, Payload: pay, DedupKey: "manifest:" + s.svc.InterfaceVersion}
+	env := Envelope{Protocol: Version, Type: TypeManifest, MsgID: newID(), TS: nowRFC3339(), ServiceID: s.svc.ServiceID, Payload: pay, DedupKey: "manifest:" + s.svc.ServiceID + ":" + s.svc.InterfaceVersion}
 	b, _ := json.Marshal(env)
 	_, err := s.js.PublishMsg(ctx, &nats.Msg{Subject: "agent.res." + s.svc.ServiceID + ".manifest", Data: b,
 		Header: nats.Header{"Nats-Msg-Id": []string{env.DedupKey}}})
