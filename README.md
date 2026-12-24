@@ -52,7 +52,7 @@ type ExecArgs struct {
     TimeoutS int    `json:"timeout_s" validate:"optional,min=1,max=600"`
 }
 
-svc := arp.New("workspace-res", "1.1.0")
+svc := arp.New("workspace-res", "0.0.1")
 svc.Resource(arp.ResourceType{Type: "workspace", Stateful: true})
 arp.TypedMethod(svc, "workspace",
     arp.Method{MethodID: "exec", Effect: "write", TimeoutMS: 600000},

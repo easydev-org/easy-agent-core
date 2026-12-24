@@ -73,7 +73,7 @@ func TestNestedPaths(t *testing.T) {
 
 func TestDispatchTypedHandlerRolesAndIdempotency(t *testing.T) {
 	_ = context.Background()
-	svc := arp.New("demo-res", "1.0.0")
+	svc := arp.New("demo-res", "0.0.1")
 	svc.Resource(arp.ResourceType{Type: "demo", Description: "demo", Stateful: true})
 	svc.Roles("demo", map[string]arp.Role{"admin": {Level: 30}, "dev": {Level: 20}})
 	arp.TypedMethod(svc, "demo", arp.Method{MethodID: "exec", Effect: "write", RequiredRole: "dev"}, func(ctx *arp.Ctx, a ExecArgs) (any, *arp.Error) {
@@ -130,7 +130,7 @@ func TestDispatchTypedHandlerRolesAndIdempotency(t *testing.T) {
 	// idempotency: same key returns stored result without running handler again
 	idem := arp.NewMemoryIdempotency(100)
 	calls := 0
-	svc2 := arp.New("demo-res", "1.0.0")
+	svc2 := arp.New("demo-res", "0.0.1")
 	svc2.Resource(arp.ResourceType{Type: "demo", Stateful: true})
 	arp.TypedMethod(svc2, "demo", arp.Method{MethodID: "exec", Effect: "write"}, func(ctx *arp.Ctx, a ExecArgs) (any, *arp.Error) {
 		calls++

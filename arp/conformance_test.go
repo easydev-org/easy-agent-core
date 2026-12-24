@@ -12,7 +12,7 @@ import (
 // TestEventsAndCancel verifies NotifyEvent reaches the event sink and Cancel
 // cancels a handler via the local server.
 func TestEventsAndCancel(t *testing.T) {
-	svc := arp.New("grp", "1.0.0")
+	svc := arp.New("grp", "0.0.1")
 	svc.Resource(arp.ResourceType{Type: "group", Stateful: true})
 	arp.TypedMethod(svc, "group", arp.Method{MethodID: "send", Effect: "write"}, func(ctx *arp.Ctx, a struct {
 		Text string `json:"text" validate:"required,minlen=1"`
@@ -30,9 +30,9 @@ func TestEventsAndCancel(t *testing.T) {
 }
 
 func TestManifestUICarried(t *testing.T) {
-	svc := arp.New("ui-test", "1.0.0")
+	svc := arp.New("ui-test", "0.0.1")
 	svc.Resource(arp.ResourceType{Type: "demo"})
-	svc.WithUI("demo", arp.UI{Base: "/res-ui/ui-test/1.0.0/", Version: "1.0.0", Detail: "demo/panel"})
+	svc.WithUI("demo", arp.UI{Base: "/res-ui/ui-test/0.0.1/", Version: "0.0.1", Detail: "demo/panel"})
 	arp.TypedMethod(svc, "demo", arp.Method{MethodID: "exec", UI: &arp.UI{Card: "demo/exec-card", Height: 200}}, func(ctx *arp.Ctx, a struct{}) (any, *arp.Error) {
 		return map[string]any{"ok": true}, nil
 	})
