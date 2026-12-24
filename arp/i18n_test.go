@@ -82,7 +82,7 @@ func TestEnvelopeLanguageReachesCtx(t *testing.T) {
 		return map[string]any{"msg": ctx.T("hi"), "lang": ctx.Language}, nil
 	})
 	srv := arp.NewLocalServer(svc, arp.Options{}, nil)
-	rp := srv.Dispatch(arp.Caller{}, "c1", "demo", "d1", "ping", nil, "", 0)
+	rp := srv.Dispatch(arp.Caller{}, "c1", "demo", "d1", "ping", []byte("{}"), "", 0)
 	if !rp.OK {
 		t.Fatalf("dispatch: %+v", rp.Error)
 	}
