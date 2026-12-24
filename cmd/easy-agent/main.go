@@ -29,8 +29,12 @@ func main() {
 		model    = flag.String("model", envOr("LLM_MODEL", ""), "default model")
 		wsURL    = flag.String("workspace-url", envOr("WORKSPACE_URL", "http://127.0.0.1:8090"), "workspace resource URL")
 		scan     = flag.Duration("scan", 2*time.Second, "queue scan interval")
+		webuiDir = flag.String("webui-dir", envOr("WEBUI_DIR", ""), "web UI dist directory served at /webui/")
 	)
 	flag.Parse()
+	if *webuiDir != "" {
+		_ = os.Setenv("WEBUI_DIR", *webuiDir)
+	}
 	ctx := context.Background()
 	if err := os.MkdirAll(*dataDir, 0755); err != nil {
 		slog.Error("data dir", "err", err)
