@@ -28,6 +28,8 @@ func (c *Core) Handler() http.Handler {
 	mux.HandleFunc("/v1/resource-requests", c.handleResourceRequests)
 	mux.HandleFunc("/v1/resource-requests/", c.handleResourceRequests)
 	mux.HandleFunc("/v1/invocations/", c.handleInvocation)
+	mux.HandleFunc("/v1/sidetalks", c.handleSidetalk)
+	mux.HandleFunc("/v1/sidetalks/", c.handleSidetalk)
 	if dir := os.Getenv("WEBUI_DIR"); dir != "" {
 		fs := http.FileServer(http.Dir(dir))
 		mux.HandleFunc("/webui/", func(w http.ResponseWriter, r *http.Request) {
@@ -294,6 +296,42 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"agent": a, "tip_id": forkTip, "forked_from": id})
+	case "sidetalk":
+		// Side-channel question: reuses the agent's chain history, only the
+		// report tool, never writes to the agent's chain/state. Async by default
+		// (returns the sidetalk record with status=running); pass wait=true to
+		// block until it finishes.
+		var req struct {
+			Question  string `json:"question"`
+			Requester string `json:"requester"`
+			Wait      bool   `json:"wait"`
+		}
+		if err := decode(r, &req); err != nil || strings.TrimSpace(req.Question) == "" {
+			writeJSON(w, 400, map[string]any{"error": "question is required"})
+			return
+		}
+		st, err := c.StartSidetalk(ctx, id, req.Question, req.Requester)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		if req.Wait {
+			if done := c.WaitSidetalk(st.ID); done != nil {
+				<-done
+				if st2, gerr := c.db.GetSidetalk(ctx, st.ID); gerr == nil {
+					writeJSON(w, 200, st2)
+					return
+				}
+			}
+		}
+		writeJSON(w, 200, st)
+	case "sidetalks":
+		list, err := c.db.ListSidetalks(ctx, id)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, list)
 	case "compact":
 		// Manual compaction: fold the older chain into a checkpoint now.
 		if ok, err := c.CompactSession(ctx, id, "manual"); err != nil {
@@ -457,4 +495,44 @@ func (c *Core) handleInvocation(w http.ResponseWriter, r *http.Request) {
 		"result": json.RawMessage(inv.Result), "error": json.RawMessage(inv.Error),
 		"ui": map[string]any{"card": card, "detail": detail, "base": base, "version": version, "height": height},
 	})
+}
+
+// handleSidetalk routes /v1/sidetalks/{id}[/cancel].
+func (c *Core) handleSidetalk(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/v1/sidetalks")
+	rest = strings.TrimPrefix(rest, "/")
+	parts := strings.SplitN(rest, "/", 2)
+	id := parts[0]
+	action := ""
+	if len(parts) == 2 {
+		action = parts[1]
+	}
+	if id == "" {
+		// GET /v1/sidetalks[?agent=ID] lists sidetalks
+		agent := r.URL.Query().Get("agent")
+		if agent == "" {
+			writeJSON(w, 400, map[string]any{"error": "agent query or id is required"})
+			return
+		}
+		list, err := c.db.ListSidetalks(r.Context(), agent)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, list)
+		return
+	}
+	if action == "cancel" && r.Method == http.MethodPost {
+		c.CancelSidetalk(id)
+	}
+	st, err := c.db.GetSidetalk(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, 404, map[string]any{"error": "sidetalk not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, st)
 }

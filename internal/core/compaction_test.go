@@ -172,3 +172,47 @@ func TestChainForkUndoAndWindows(t *testing.T) {
 	}
 	_ = llm.RoleUser
 }
+
+func TestSidetalkUsesChainWithoutForkingAgent(t *testing.T) {
+	ctx := context.Background()
+	c, db := newTestCore(t)
+	_, _ = db.CreateAgent(ctx, "a1", "", "m", "", false)
+	_, _ = db.AppendMessage(ctx, store.Message{AgentID: "a1", Role: "user", Content: json.RawMessage(`{"text":"hello"}`)})
+	_, _ = db.AppendMessage(ctx, store.Message{AgentID: "a1", Role: "assistant", Content: json.RawMessage(`{"text":"hi there"}`)})
+	// start a sidetalk without an LLM: it must create a record bound to the
+	// agent's current tip and fail cleanly without touching the agent's chain.
+	before, _ := db.Messages(ctx, "a1", 0)
+	st, err := c.StartSidetalk(ctx, "a1", "what are you doing?", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.AgentID != "a1" || st.ForkTip != before[len(before)-1].ID {
+		t.Fatalf("sidetalk should snapshot the agent tip: %+v", st)
+	}
+	if done := c.WaitSidetalk(st.ID); done != nil {
+		<-done
+	}
+	got, _ := db.GetSidetalk(ctx, st.ID)
+	if got.Status != "failed" {
+		t.Fatalf("without llm sidetalk should fail, got %+v", got)
+	}
+	after, _ := db.Messages(ctx, "a1", 0)
+	if len(after) != len(before) {
+		t.Fatalf("sidetalk wrote to the agent chain: %d -> %d", len(before), len(after))
+	}
+	agents, _ := db.AllAgents(ctx)
+	if len(agents) != 1 {
+		t.Fatalf("sidetalk must not create an agent row: %d agents", len(agents))
+	}
+}
+
+// sidetalkChecker mirrors the runSidetalk report validation for unit tests.
+func TestSidetalkReportToolOnly(t *testing.T) {
+	tools := []llm.ToolDef{sidetalkReportTool()}
+	if len(tools) != 1 || tools[0].Name != "report" {
+		t.Fatalf("sidetalk must expose only report: %+v", tools)
+	}
+	if got := sidetalkSystemPrompt(store.Agent{ID: "a1"}, sidetalkMaxSteps); !strings.Contains(got, "ONE tool") {
+		t.Fatalf("system prompt: %s", got)
+	}
+}

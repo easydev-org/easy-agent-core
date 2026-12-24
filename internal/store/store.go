@@ -40,7 +40,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 func (s *Store) Close() { _ = s.db.Close() }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, schema); err != nil {
+	if _, err := s.db.ExecContext(ctx, schema+sidetalkSchema); err != nil {
 		return err
 	}
 	return s.ensureTipColumn(ctx)
