@@ -252,6 +252,9 @@ func (b *arpBridge) handleProvisionResult(data []byte) {
 		// the read model used by resource(action=list)). Preserve role/scope
 		// already recorded at approval time when the request did not carry one.
 		svcID := b.core.serviceIDForType(req.ResourceType)
+		if svcID == "" {
+			svcID = env.ServiceID
+		}
 		if p.AccountID != "" {
 			_ = b.core.db.UpsertAccount(ctx, svcID, p.AccountID)
 			existing, found, _ := b.core.db.FindAccountResource(ctx, p.AccountID, req.ResourceType, p.ResourceID)
@@ -285,8 +288,7 @@ func (b *arpBridge) handleProvisionResult(data []byte) {
 			DedupKey: "reqresult:" + req.ID})
 		return
 	}
-	// provisioning failed: revoke grant and tell the agent
-	_, _ = b.core.db.RevokeGrants(ctx, req.AgentID, req.ResourceType, p.ResourceID)
+	// provisioning failed: tell the agent
 	msg := "provisioning failed"
 	if p.Error != nil {
 		msg = p.Error.Code + ": " + p.Error.Message

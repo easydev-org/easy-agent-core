@@ -46,7 +46,7 @@ type Ctx struct {
 	Method    string
 	Role      string
 	// AccountID is the provider-side account that holds Resource (injected by
-	// core into the invoke payload). Empty in legacy/no-account paths.
+	// core into the invoke payload).
 	AccountID string
 	// Language is this call's lang (zh/en), read from the invoke payload's
 	// per-call `lang` field (core adds it to every invoke automatically). It is
@@ -221,55 +221,11 @@ func (s *Service) Manifest() Manifest {
 	return Manifest{ServiceID: s.ServiceID, InterfaceVersion: s.InterfaceVersion, Description: s.Description, Descriptions: s.Descriptions, ResourceTypes: rts}
 }
 
-// RoleStore is the legacy resource_id → role map (deprecated: superseded by
-// AccountStore, which keys roles by (account_id, resource_type, resource_id)).
-// It is kept so existing services/tests compile during migration; role
-// resolution prefers the account store and falls back to the RoleStore only
-// when no account id is present on the invoke.
-type RoleStore interface {
-	Get(resourceType, resourceID string) string
-	Set(resourceType, resourceID, role string)
-	Delete(resourceType, resourceID string)
-}
-
-// MemoryRoleStore is the default in-memory RoleStore.
-type MemoryRoleStore struct {
-	mu   sync.RWMutex
-	role map[string]string
-}
-
-func NewMemoryRoleStore() *MemoryRoleStore { return &MemoryRoleStore{role: map[string]string{}} }
-
-func (m *MemoryRoleStore) key(rt, rid string) string { return rt + "\x00" + rid }
-
-func (m *MemoryRoleStore) Get(rt, rid string) string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.role[m.key(rt, rid)]
-}
-
-func (m *MemoryRoleStore) Set(rt, rid, role string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if role == "" {
-		delete(m.role, m.key(rt, rid))
-		return
-	}
-	m.role[m.key(rt, rid)] = role
-}
-
-func (m *MemoryRoleStore) Delete(rt, rid string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.role, m.key(rt, rid))
-}
-
 // Options configure a running service.
 type Options struct {
 	NATSURL      string
 	FilesURL     string       // public file service base URL (for FileClient)
 	AccountStore AccountStore // accounts + their resources/roles (source of truth)
-	RoleStore    RoleStore    // deprecated: resource_id → role fallback when no account id
 	Idempotency  IdempotencyStore
 	MaxPayload   int
 	Concurrency  int
@@ -348,9 +304,6 @@ func NewServer(svc *Service, opt Options) *Server {
 	}
 	if opt.AccountStore == nil {
 		opt.AccountStore = NewMemoryAccountStore()
-	}
-	if opt.RoleStore == nil {
-		opt.RoleStore = NewMemoryRoleStore()
 	}
 	if opt.Concurrency <= 0 {
 		opt.Concurrency = 16
@@ -651,25 +604,18 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 	send(rp)
 }
 
-// roleFor resolves the caller's role for the target resource. With an account
-// id (the normal path) the account's resource list is the source of truth; an
-// account that does not hold this resource has no role. Without an account id
-// (legacy path) it falls back to the deprecated resource_id → role store.
+// roleFor resolves the caller's role for the target resource from the
+// account's resource list (the account store is the single source of truth).
+// An unknown account, or one that does not hold this resource, has no role.
 func (s *Server) roleFor(accountID string, p InvokePayload) string {
-	if accountID != "" {
-		if s.opt.AccountStore == nil {
-			return ""
-		}
-		b, ok := s.opt.AccountStore.FindResource(accountID, p.ResourceType, p.ResourceID)
-		if !ok || b.Expired() {
-			return ""
-		}
-		return b.Role
-	}
-	if s.opt.RoleStore == nil {
+	if accountID == "" || s.opt.AccountStore == nil {
 		return ""
 	}
-	return s.opt.RoleStore.Get(p.ResourceType, p.ResourceID)
+	b, ok := s.opt.AccountStore.FindResource(accountID, p.ResourceType, p.ResourceID)
+	if !ok || b.Expired() {
+		return ""
+	}
+	return b.Role
 }
 
 func forbiddenByResource(p InvokePayload, accountID, requiredRole, actualRole string) *Error {
@@ -813,11 +759,6 @@ func (s *Server) handleProvisionMsg(m jetstream.Msg) {
 			res.OK = false
 			res.Error = NewError(ErrInternal, err.Error(), nil)
 		}
-		// Legacy role map: keep it in sync for callers that invoke without an
-		// account id (migration fallback).
-		if res.OK && a.Role != "" && s.opt.RoleStore != nil && a.ResourceID != "" {
-			s.opt.RoleStore.Set(a.ResourceType, a.ResourceID, a.Role)
-		}
 		res.OK = res.OK && res.Error == nil
 		_ = s.publishProvisionResult(env, res)
 	}()
@@ -837,10 +778,6 @@ func (s *Server) handleDeprovisionMsg(m jetstream.Msg) {
 	var removed bool
 	if s.opt.AccountStore != nil && a.AccountID != "" && a.ResourceID != "" {
 		removed = s.opt.AccountStore.RemoveResource(a.AccountID, a.ResourceType, a.ResourceID)
-	}
-	if a.AccountID == "" && s.opt.RoleStore != nil {
-		// legacy deprovision without account: clear the resource_id → role entry
-		s.opt.RoleStore.Delete(a.ResourceType, a.ResourceID)
 	}
 	if h, ok := s.svc.deprovisions[a.ResourceType]; ok && h != nil {
 		_ = h(&Ctx{ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "deprovision", AccountID: a.AccountID}, a)
@@ -998,7 +935,7 @@ func newID() string {
 }
 
 // DispatchProvision runs a provision handler locally (tests): same semantics
-// as the NATS path — ensure account, add the resource to it, sync legacy roles.
+// as the NATS path — ensure account, add the resource to it.
 func (s *Server) DispatchProvision(a ProvisionArgs) ProvisionResult {
 	aid := a.AccountID
 	if aid == "" {
@@ -1028,9 +965,6 @@ func (s *Server) DispatchProvision(a ProvisionArgs) ProvisionResult {
 		res.Error = NewError(ErrInternal, err.Error(), nil)
 		return res
 	}
-	if res.OK && a.Role != "" && s.opt.RoleStore != nil && a.ResourceID != "" {
-		s.opt.RoleStore.Set(a.ResourceType, a.ResourceID, a.Role)
-	}
 	res.OK = res.OK && res.Error == nil
 	return res
 }
@@ -1040,9 +974,6 @@ func (s *Server) DispatchProvision(a ProvisionArgs) ProvisionResult {
 func (s *Server) DispatchDeprovision(a ProvisionArgs) {
 	if s.opt.AccountStore != nil && a.AccountID != "" && a.ResourceID != "" {
 		s.opt.AccountStore.RemoveResource(a.AccountID, a.ResourceType, a.ResourceID)
-	}
-	if a.AccountID == "" && s.opt.RoleStore != nil {
-		s.opt.RoleStore.Delete(a.ResourceType, a.ResourceID)
 	}
 	if h := s.svc.deprovisions[a.ResourceType]; h != nil {
 		_ = h(&Ctx{ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "deprovision", AccountID: a.AccountID}, a)

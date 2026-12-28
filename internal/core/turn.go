@@ -81,7 +81,7 @@ func toolDefs() []llm.ToolDef {
 		Name: "resource",
 		Description: "Discover and manage resources (tools provided by resource services). " +
 			"action=list|get: list resources/methods you can use (synchronous); " +
-			"action=status: your grants; action=request|release: ask admin for a resource / give one back. " +
+			"action=status: your accounts and their resources; action=request|release: ask admin for a resource / give one back. " +
 			"To actually call a resource method use the separate `invoke` tool.",
 		Parameters: map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
 			"action":        map[string]any{"type": "string", "enum": []any{"list", "get", "status", "request", "release"}},

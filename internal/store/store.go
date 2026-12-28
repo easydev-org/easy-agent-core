@@ -119,19 +119,6 @@ CREATE TABLE IF NOT EXISTS account_resources (
   PRIMARY KEY (account_id, resource_type, resource_id)
 );
 CREATE INDEX IF NOT EXISTS account_resources_res ON account_resources(resource_type, resource_id);
-CREATE TABLE IF NOT EXISTS resource_grants (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  agent_id TEXT NOT NULL,
-  resource_type TEXT NOT NULL DEFAULT '*',
-  resource_id TEXT NOT NULL DEFAULT '*',
-  method TEXT NOT NULL DEFAULT '*',
-  role TEXT NOT NULL DEFAULT '',
-  scope TEXT NOT NULL DEFAULT '',
-  active INTEGER NOT NULL DEFAULT 1,
-  expires_at TEXT,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  revoked_at TEXT
-);
 CREATE TABLE IF NOT EXISTS plans (
   agent_id TEXT PRIMARY KEY,
   plan TEXT NOT NULL,
@@ -155,7 +142,6 @@ CREATE TABLE IF NOT EXISTS resource_requests (
   status TEXT NOT NULL DEFAULT 'pending',
   decided_by TEXT NOT NULL DEFAULT '',
   decided_at TEXT,
-  grant_id INTEGER NOT NULL DEFAULT 0,
   result TEXT,
   error TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -448,111 +434,6 @@ func (s *Store) Services(ctx context.Context) (map[string]json.RawMessage, error
 			return nil, err
 		}
 		out[id] = json.RawMessage(m)
-	}
-	return out, rows.Err()
-}
-
-type Grant struct {
-	ID           int64      `json:"id"`
-	AgentID      string     `json:"agent_id"`
-	ResourceType string     `json:"resource_type"`
-	ResourceID   string     `json:"resource_id"`
-	Method       string     `json:"method"`
-	Role         string     `json:"role"`
-	Scope        string     `json:"scope"`
-	Active       bool       `json:"active"`
-	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
-}
-
-func (s *Store) CheckGrant(ctx context.Context, agentID, resourceType, resourceID, method, requiredScope string) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT resource_type,resource_id,method,scope,expires_at,active FROM resource_grants WHERE agent_id=?`, agentID)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	found := false
-	for rows.Next() {
-		var rt, rid, rm, scope string
-		var exp sql.NullString
-		var active int
-		if err := rows.Scan(&rt, &rid, &rm, &scope, &exp, &active); err != nil {
-			return false, err
-		}
-		if active == 0 {
-			continue
-		}
-		if exp.Valid && exp.String != "" {
-			if t, perr := time.Parse(time.RFC3339, exp.String); perr == nil && t.Before(time.Now()) {
-				continue
-			}
-		}
-		if rt != "*" && rt != resourceType {
-			continue
-		}
-		if rid != "*" && rid != resourceID {
-			continue
-		}
-		if rm != "*" && rm != method {
-			continue
-		}
-		if requiredScope != "" && scope != "" && scope != "*" && scope != requiredScope {
-			continue
-		}
-		found = true
-	}
-	return found, rows.Err()
-}
-
-func (s *Store) Grant(ctx context.Context, g Grant) error {
-	if g.ResourceType == "" {
-		g.ResourceType = "*"
-	}
-	if g.ResourceID == "" {
-		g.ResourceID = "*"
-	}
-	if g.Method == "" {
-		g.Method = "*"
-	}
-	var exp any
-	if g.ExpiresAt != nil {
-		exp = g.ExpiresAt.UTC().Format(time.RFC3339)
-	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO resource_grants(agent_id,resource_type,resource_id,method,role,scope,active,expires_at)
-		VALUES(?,?,?,?,?,?,1,?)`, g.AgentID, g.ResourceType, g.ResourceID, g.Method, g.Role, g.Scope, exp)
-	return err
-}
-
-func (s *Store) RevokeGrants(ctx context.Context, agentID, resourceType, resourceID string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE resource_grants SET active=0, revoked_at=CURRENT_TIMESTAMP
-		WHERE agent_id=? AND (?='' OR resource_type=?) AND (?='' OR resource_id=?) AND active=1`,
-		agentID, resourceType, resourceType, resourceID, resourceID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
-func (s *Store) ListGrants(ctx context.Context, agentID string) ([]Grant, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,agent_id,resource_type,resource_id,method,role,scope,active,expires_at FROM resource_grants WHERE (?='' OR agent_id=?) ORDER BY id`, agentID, agentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Grant
-	for rows.Next() {
-		var g Grant
-		var active int
-		var exp sql.NullString
-		if err := rows.Scan(&g.ID, &g.AgentID, &g.ResourceType, &g.ResourceID, &g.Method, &g.Role, &g.Scope, &active, &exp); err != nil {
-			return nil, err
-		}
-		g.Active = active != 0
-		if exp.Valid && exp.String != "" {
-			if t, perr := time.Parse(time.RFC3339, exp.String); perr == nil {
-				g.ExpiresAt = &t
-			}
-		}
-		out = append(out, g)
 	}
 	return out, rows.Err()
 }

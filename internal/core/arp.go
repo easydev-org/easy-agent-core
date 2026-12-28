@@ -254,8 +254,8 @@ func (b *arpBridge) handleEvent(data []byte) {
 	defer cancel()
 	// Events carry account_id(s): core maps account_id → agent_id via the
 	// agent_accounts binding table and delivers to agent.inbox.<agent_id>.
-	// Providers that omit account ids (legacy) fall back to the read cache of
-	// account_resources; only if neither exists do we fall back to old grants.
+	// Providers that omit account ids fall back to the account-resource read
+	// cache (accounts known to hold this resource).
 	svcID := env.ServiceID
 	accountIDs := append([]string(nil), p.AccountIDs...)
 	if p.AccountID != "" && !containsString(accountIDs, p.AccountID) {
@@ -270,7 +270,7 @@ func (b *arpBridge) handleEvent(data []byte) {
 		}
 	}
 	if len(accountIDs) == 0 {
-		// Fallback 1: provider-side read cache (accounts holding this resource).
+		// Fallback: account-resource read cache (accounts holding this resource).
 		if rows, err := b.core.db.AccountsHoldingResource(ctx, p.ResourceType, p.ResourceID); err == nil {
 			for _, r := range rows {
 				if r.ExpiresAt != nil && r.ExpiresAt.Before(time.Now()) {
@@ -283,42 +283,22 @@ func (b *arpBridge) handleEvent(data []byte) {
 			}
 		}
 	}
-	if len(accountIDs) > 0 {
-		for _, aid := range accountIDs {
-			svc := svcID
-			if svc == "" {
-				svc, _ = b.core.db.GetAccountService(ctx, aid)
-			}
-			// Map account → agents bound on that service (and, as a safety net,
-			// any binding with this account id if the service is still unknown).
-			bound, _ := b.core.db.AgentsForAccount(ctx, svc, aid)
-			if svc == "" || len(bound) == 0 {
-				all, _ := b.core.db.ListAccountBindings(ctx, "")
-				for _, bd := range all {
-					if bd.AccountID == aid && (svc == "" || bd.ServiceID == svc) {
-						bound = append(bound, bd.AgentID)
-					}
+	for _, aid := range accountIDs {
+		svc := svcID
+		if svc == "" {
+			svc, _ = b.core.db.GetAccountService(ctx, aid)
+		}
+		bound, _ := b.core.db.AgentsForAccount(ctx, svc, aid)
+		if svc == "" || len(bound) == 0 {
+			all, _ := b.core.db.ListAccountBindings(ctx, "")
+			for _, bd := range all {
+				if bd.AccountID == aid && (svc == "" || bd.ServiceID == svc) {
+					bound = append(bound, bd.AgentID)
 				}
 			}
-			for _, a := range bound {
-				addAgent(a)
-			}
 		}
-	}
-	if len(agents) == 0 && len(accountIDs) == 0 {
-		// Fallback 2 (legacy): grants matching the event resource.
-		grants, _ := b.core.db.ListGrants(ctx, "")
-		for _, g := range grants {
-			if !g.Active || (g.ExpiresAt != nil && g.ExpiresAt.Before(time.Now())) {
-				continue
-			}
-			if g.ResourceType != "*" && g.ResourceType != p.ResourceType {
-				continue
-			}
-			if !eventGrantMatches(g.ResourceID, p.ResourceID, g.Role) {
-				continue
-			}
-			addAgent(g.AgentID)
+		for _, a := range bound {
+			addAgent(a)
 		}
 	}
 	for _, agentID := range agents {
@@ -443,32 +423,4 @@ func (c *Core) failInvocation(inv store.Invocation, msg string) error {
 		"method": inv.Method, "ok": false, "error": map[string]any{"code": arp.ErrUnavailable, "message": msg}})
 	return c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
 		Body: body, CallID: inv.CallID, DedupKey: "result:" + inv.CallID})
-}
-
-// eventGrantMatches: exact match, wildcard, scoped grant of the same resource
-// (github.repo/o/r#scope matches base event), or parent repo grant for a child
-// resource event (maintainers see child branch/pr events).
-func eventGrantMatches(grantRID, eventRID, grantRole string) bool {
-	if grantRID == "*" || grantRID == eventRID {
-		return true
-	}
-	if strings.HasPrefix(grantRID, eventRID+"#") {
-		return true
-	}
-	base := func(s string) string {
-		if i := strings.Index(s, "#"); i >= 0 {
-			return s[:i]
-		}
-		return s
-	}
-	if base(grantRID) == base(eventRID) {
-		return true
-	}
-	if strings.HasPrefix(eventRID, grantRID+"/") && grantRole == "maintainer" {
-		return true
-	}
-	if idx := strings.Index(eventRID, "/"); idx > 0 {
-		// parent of github.branch/... or github.pr/... is github.repo/<o>/<r>
-	}
-	return false
 }

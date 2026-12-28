@@ -164,6 +164,24 @@ func TestAccountEventsCarryAccountIDs(t *testing.T) {
 	}
 }
 
+func TestAccountStoreNoHandlerProvisionCreateAccount(t *testing.T) {
+	// Provision with no handler and no resource_id creates the account only.
+	svc, accts := newAccountService()
+	_ = svc
+	plain := arp.New("plain-res", "0.0.1")
+	plain.Resource(arp.ResourceType{Type: "item"})
+	srv := arp.NewLocalServer(plain, arp.Options{AccountStore: accts}, nil)
+	res := srv.DispatchProvision(arp.ProvisionArgs{RequestID: "reg", AccountID: "acc-empty"})
+	if !res.OK || res.AccountID != "acc-empty" {
+		t.Fatalf("register empty account: %+v", res)
+	}
+	if _, ok := accts.GetAccount("acc-empty"); !ok {
+		t.Fatal("account not created")
+	}
+	// deprovision of an unknown resource still succeeds and reports removed=false
+	srv.DispatchDeprovision(arp.ProvisionArgs{AccountID: "acc-empty", ResourceType: "item", ResourceID: "x"})
+}
+
 func TestProvisionArgsHaveNoAgentIdentity(t *testing.T) {
 	raw, _ := json.Marshal(arp.ProvisionArgs{AccountID: "acc-1", ResourceType: "ws", ResourceID: "w"})
 	s := string(raw)

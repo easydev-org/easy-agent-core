@@ -137,45 +137,12 @@ func TestAdminAccountAPIAndBinding(t *testing.T) {
 		t.Fatalf("a2 should still see ws-a: %+v", vis)
 	}
 
-	// unbind a2: no account → listVisible empty (legacy grant mirror from a2's add
-	// is still active in resource_grants, so listVisible includes it only via
-	// legacy fallback; remove it to check the account path cleanly)
+	// unbind a2: no account → listVisible empty
 	code, out = doJSON(t, h, http.MethodDelete, "/v1/agents/a2/accounts/workspace-res", nil)
 	if code != 200 || out["unbound"] != true {
 		t.Fatalf("unbind: %d %v", code, out)
 	}
 	if aid, _ := db.AccountForAgent(ctx, "a2", "workspace-res"); aid != "" {
 		t.Fatalf("a2 still bound: %q", aid)
-	}
-}
-
-func TestLegacyGrantsShimAddsToAccount(t *testing.T) {
-	ctx := context.Background()
-	c, db := newAccountTestCore(t)
-	h := c.Handler()
-	_, _ = db.CreateAgent(ctx, "a1", "a1", "m", "", false)
-	// legacy POST /v1/grants creates an account + adds resource + legacy grant
-	code, out := doJSON(t, h, http.MethodPost, "/v1/grants",
-		map[string]any{"agent_id": "a1", "resource_type": "workspace", "resource_id": "ws-1", "role": "user"})
-	if code != 200 || out["account_id"] == "" {
-		t.Fatalf("legacy grant: %d %v", code, out)
-	}
-	aid := out["account_id"].(string)
-	if res, _ := db.ListAccountResources(ctx, aid); len(res) != 1 || res[0].ResourceID != "ws-1" {
-		t.Fatalf("account resources after legacy grant: %+v", res)
-	}
-	// legacy DELETE removes from account too
-	code, _ = doJSON(t, h, http.MethodDelete, "/v1/grants?agent=a1&resource_type=workspace&resource_id=ws-1", nil)
-	if code != 200 {
-		t.Fatalf("legacy revoke: %d", code)
-	}
-	if res, _ := db.ListAccountResources(ctx, aid); len(res) != 0 {
-		t.Fatalf("account resources after legacy revoke: %+v", res)
-	}
-	// legacy wildcard grant is rejected (needs a concrete resource)
-	code, out = doJSON(t, h, http.MethodPost, "/v1/grants",
-		map[string]any{"agent_id": "a1", "resource_type": "workspace", "resource_id": "*"})
-	if code != 400 {
-		t.Fatalf("wildcard grant should be rejected: %d %v", code, out)
 	}
 }

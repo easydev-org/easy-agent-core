@@ -84,25 +84,27 @@ func TestDispatchTypedHandlerRolesAndIdempotency(t *testing.T) {
 	})
 
 	_ = context.Background()
-	rs := arp.NewMemoryRoleStore()
-	rs.Set("demo", "d1", "dev")
-	_ = rs
-	h := rsdktest.New(svc, arp.Options{RoleStore: rs})
+	accts := arp.NewMemoryAccountStore()
+	accts.PutAccount("acc-dev")
+	_ = accts.PutResource("acc-dev", arp.ResourceBinding{ResourceType: "demo", ResourceID: "d1", Role: "dev"})
+	accts.PutAccount("acc-admin")
+	_ = accts.PutResource("acc-admin", arp.ResourceBinding{ResourceType: "demo", ResourceID: "d-admin", Role: "admin"})
+	h := rsdktest.New(svc, arp.Options{AccountStore: accts})
 
 	rsdktest.ValidateManifest(t, svc.Manifest())
 
 	// valid call
-	rp := h.Call("a1", "c1", "demo", "d1", "exec", map[string]any{"cmd": "ls"})
+	rp := h.Call("acc-dev", "c1", "demo", "d1", "exec", map[string]any{"cmd": "ls"})
 	if !rp.OK || rp.Role != "dev" {
 		t.Fatalf("valid call: %+v", rp)
 	}
 
 	// invalid args: must be invalid_args with violations, handler not called
-	rp = h.Call("a1", "c2", "demo", "d1", "exec", map[string]any{"cmd": 42})
+	rp = h.Call("acc-dev", "c2", "demo", "d1", "exec", map[string]any{"cmd": 42})
 	rsdktest.ExpectInvalidArgs(t, rp, "cmd")
 
-	// missing role -> forbidden denied_by=resource
-	rp = h.Call("a3", "c3", "demo", "d1-unknown", "exec", map[string]any{"cmd": "ls"})
+	// account does not hold the resource -> forbidden denied_by=resource
+	rp = h.Call("acc-dev", "c3", "demo", "d1-unknown", "exec", map[string]any{"cmd": "ls"})
 	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
 		t.Fatalf("expected forbidden, got %+v", rp)
 	}
@@ -110,19 +112,24 @@ func TestDispatchTypedHandlerRolesAndIdempotency(t *testing.T) {
 		t.Fatalf("forbidden details: %+v", rp.Error.Details)
 	}
 
-	// role hierarchy: dev cannot call admin_only, admin can (role carried by resource_id)
-	rp = h.Call("a1", "c4", "demo", "d1", "admin_only", map[string]any{"cmd": "x"})
+	// role hierarchy: dev cannot call admin_only, admin can
+	rp = h.Call("acc-dev", "c4", "demo", "d1", "admin_only", map[string]any{"cmd": "x"})
 	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
 		t.Fatalf("dev called admin_only: %+v", rp)
 	}
-	rs.Set("demo", "d-admin", "admin")
-	rp = h.Call("a2", "c5", "demo", "d-admin", "admin_only", map[string]any{"cmd": "x"})
+	rp = h.Call("acc-admin", "c5", "demo", "d-admin", "admin_only", map[string]any{"cmd": "x"})
 	if !rp.OK {
 		t.Fatalf("admin call: %+v", rp)
 	}
 
+	// no account id at all -> forbidden (no legacy role fallback)
+	rp = h.CallNoAccount("c5b", "demo", "d1", "exec", map[string]any{"cmd": "ls"})
+	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("no-account call must be forbidden: %+v", rp)
+	}
+
 	// unknown method -> api_changed with known_methods
-	rp = h.Call("a1", "c6", "demo", "d1", "nope", map[string]any{})
+	rp = h.Call("acc-dev", "c6", "demo", "d1", "nope", map[string]any{})
 	if rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrAPIChanged {
 		t.Fatalf("unknown method: %+v", rp)
 	}

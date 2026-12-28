@@ -15,8 +15,8 @@ func NewLocalServer(svc *Service, opt Options, out func(kind string, env Envelop
 func (s *Server) Service() *Service { return s.svc }
 
 // Dispatch runs one invoke synchronously through the same validation, role
-// check, idempotency and error path as the NATS path (legacy path: no
-// account id, role resolved from the deprecated RoleStore).
+// check, idempotency and error path as the NATS path, with no account id (all
+// role-requiring methods are therefore forbidden).
 func (s *Server) Dispatch(caller Caller, callID, resourceType, resourceID, method string, args json.RawMessage, idemKey string, deadlineMS int) ResultPayload {
 	return s.DispatchAccount(caller, callID, "", resourceType, resourceID, method, args, idemKey, deadlineMS)
 }

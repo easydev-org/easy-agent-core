@@ -22,7 +22,6 @@ func (c *Core) Handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/agents", c.handleAgents)
 	mux.HandleFunc("/v1/agents/", c.handleAgent)
-	mux.HandleFunc("/v1/grants", c.handleGrants)
 	mux.HandleFunc("/v1/accounts", c.handleAccounts)
 	mux.HandleFunc("/v1/accounts/", c.handleAccounts)
 	mux.HandleFunc("/v1/services", c.handleServices)
@@ -470,71 +469,6 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, invs)
 	default:
 		writeJSON(w, 404, map[string]any{"error": "unknown action"})
-	}
-}
-
-// handleGrants is the legacy grant API kept as a compatibility shim over the
-// account model: POST adds the resource to the agent's account for the service
-// (creating/binding the account if needed), DELETE removes it.
-func (c *Core) handleGrants(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	switch r.Method {
-	case http.MethodGet:
-		agent := r.URL.Query().Get("agent")
-		gs, err := c.db.ListGrants(ctx, agent)
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, gs)
-	case http.MethodPost:
-		var g store.Grant
-		if err := decode(r, &g); err != nil || g.AgentID == "" {
-			writeJSON(w, 400, map[string]any{"error": "agent_id is required"})
-			return
-		}
-		if g.ResourceType == "" || g.ResourceType == "*" || g.ResourceID == "" || g.ResourceID == "*" {
-			writeJSON(w, 400, map[string]any{"error": "resource_type and resource_id are required (grants are per-resource under the account model)"})
-			return
-		}
-		svcID := c.serviceIDForType(g.ResourceType)
-		if svcID == "" {
-			writeJSON(w, 400, map[string]any{"error": "no resource service for type " + g.ResourceType})
-			return
-		}
-		ttl := 0
-		if g.ExpiresAt != nil {
-			ttl = int(time.Until(*g.ExpiresAt).Seconds())
-			if ttl < 1 {
-				ttl = 1
-			}
-		}
-		aid, err := c.addAccountResource(ctx, g.AgentID, svcID, g.ResourceType, g.ResourceID, g.Role, g.Scope, ttl, "admin")
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true, "account_id": aid})
-	case http.MethodDelete:
-		agent := r.URL.Query().Get("agent")
-		rt := r.URL.Query().Get("resource_type")
-		rid := r.URL.Query().Get("resource_id")
-		if agent != "" && rt != "" && rid != "" {
-			if svcID := c.serviceIDForType(rt); svcID != "" {
-				if _, err := c.removeAccountResource(ctx, agent, svcID, rt, rid); err != nil {
-					writeJSON(w, 500, map[string]any{"error": err.Error()})
-					return
-				}
-			}
-		}
-		n, err := c.db.RevokeGrants(ctx, agent, rt, rid)
-		if err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"revoked": n})
-	default:
-		writeJSON(w, 405, map[string]any{"error": "method not allowed"})
 	}
 }
 

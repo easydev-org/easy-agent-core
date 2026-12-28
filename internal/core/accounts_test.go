@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/easydev-org/easy-agent-core/arp"
 	"github.com/easydev-org/easy-agent-core/internal/store"
 )
 
@@ -94,44 +93,6 @@ func TestAccountResourceCacheAndSharing(t *testing.T) {
 	}
 }
 
-func TestMigrateGrantsToAccountsIdempotent(t *testing.T) {
-	ctx := context.Background()
-	db := newTestStore(t)
-	_ = db.Grant(ctx, store.Grant{AgentID: "a1", ResourceType: "workspace", ResourceID: "ws-1", Role: "user"})
-	_ = db.Grant(ctx, store.Grant{AgentID: "a1", ResourceType: "workspace", ResourceID: "ws-2", Role: "user"})
-	_ = db.Grant(ctx, store.Grant{AgentID: "a2", ResourceType: "web", ResourceID: "web", Role: "watcher"})
-	serviceOf := map[string]string{"workspace": "workspace-res", "web": "web-res"}
-	n, err := db.MigrateGrantsToAccounts(ctx, serviceOf)
-	if err != nil || n != 3 {
-		t.Fatalf("migrate: n=%d err=%v", n, err)
-	}
-	// a1 has exactly one account on workspace-res holding both workspaces
-	aid1, _ := db.AccountForAgent(ctx, "a1", "workspace-res")
-	if aid1 == "" {
-		t.Fatal("a1 has no account")
-	}
-	res, _ := db.ListAccountResources(ctx, aid1)
-	if len(res) != 2 {
-		t.Fatalf("a1 resources: %+v", res)
-	}
-	aid2, _ := db.AccountForAgent(ctx, "a2", "web-res")
-	if aid2 == "" || aid2 == aid1 {
-		t.Fatalf("a2 account: %q (a1=%q)", aid2, aid1)
-	}
-	// idempotent: second run does not create new accounts/resources
-	n2, err := db.MigrateGrantsToAccounts(ctx, serviceOf)
-	if err != nil || n2 != 3 {
-		t.Fatalf("second migrate: n=%d err=%v", n2, err)
-	}
-	if aid1b, _ := db.AccountForAgent(ctx, "a1", "workspace-res"); aid1b != aid1 {
-		t.Fatalf("account changed on rerun: %q -> %q", aid1, aid1b)
-	}
-	res2, _ := db.ListAccountResources(ctx, aid1)
-	if len(res2) != 2 {
-		t.Fatalf("resources duplicated: %+v", res2)
-	}
-}
-
 func TestNewAccountIDUniqueAndOpaque(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 100; i++ {
@@ -142,5 +103,3 @@ func TestNewAccountIDUniqueAndOpaque(t *testing.T) {
 		seen[id] = true
 	}
 }
-
-var _ = arp.Version

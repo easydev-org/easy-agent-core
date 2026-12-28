@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -258,78 +257,4 @@ func (s *Store) AccountsHoldingResource(ctx context.Context, resourceType, resou
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-// MigrateGrantsToAccounts converts legacy resource_grants rows into per-
-// (agent, service) accounts holding the granted resources. It is idempotent:
-// grants that already have a corresponding account resource are skipped, and
-// existing account bindings are never overwritten.
-//
-// serviceOf maps resource_type → service_id (from cached manifests); grants for
-// types without a known service are skipped.
-func (s *Store) MigrateGrantsToAccounts(ctx context.Context, serviceOf map[string]string) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT agent_id,resource_type,resource_id,role,scope,expires_at FROM resource_grants WHERE active=1 ORDER BY id`)
-	if err != nil {
-		return 0, err
-	}
-	type grantRow struct {
-		agent, rt, rid, role, scope string
-		exp                         sql.NullString
-	}
-	var grants []grantRow
-	for rows.Next() {
-		var g grantRow
-		if err := rows.Scan(&g.agent, &g.rt, &g.rid, &g.role, &g.scope, &g.exp); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		grants = append(grants, g)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	migrated := 0
-	for _, g := range grants {
-		svcID := serviceOf[g.rt]
-		if svcID == "" {
-			continue
-		}
-		binding, found, err := s.GetAccountBinding(ctx, g.agent, svcID)
-		if err != nil {
-			return migrated, err
-		}
-		aid := binding.AccountID
-		if !found || aid == "" {
-			aid = fmt.Sprintf("acc_%d", time.Now().UnixNano())
-			// ensure unique even within the same nanosecond loop
-			for i := 0; ; i++ {
-				svc, err := s.GetAccountService(ctx, aid)
-				if err != nil {
-					return migrated, err
-				}
-				if svc == "" {
-					break
-				}
-				aid = fmt.Sprintf("acc_%d_%d", time.Now().UnixNano(), i+1)
-			}
-			if err := s.BindAccount(ctx, g.agent, svcID, aid); err != nil {
-				return migrated, err
-			}
-			if err := s.UpsertAccount(ctx, svcID, aid); err != nil {
-				return migrated, err
-			}
-		}
-		r := AccountResource{AccountID: aid, ServiceID: svcID, ResourceType: g.rt, ResourceID: g.rid, Role: g.role, Scope: g.scope}
-		if g.exp.Valid && g.exp.String != "" {
-			if t, perr := time.Parse(time.RFC3339, g.exp.String); perr == nil {
-				r.ExpiresAt = &t
-			}
-		}
-		if err := s.PutAccountResource(ctx, svcID, aid, r); err != nil {
-			return migrated, err
-		}
-		migrated++
-	}
-	return migrated, nil
 }

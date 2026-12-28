@@ -46,22 +46,25 @@ func New(svc *arp.Service, opt arp.Options) *Harness {
 	return h
 }
 
-// Call invokes a method as the given agent and returns the result payload.
-func (h *Harness) Call(_ string, callID, resourceType, resourceID, method string, args any) arp.ResultPayload {
-	raw, _ := json.Marshal(args)
-	return h.Server.Dispatch(arp.Caller{}, callID, resourceType, resourceID, method, raw, "", 0)
-}
-
-// CallAccount invokes a method as the given account (account model: role is
-// resolved from the account's resource list in the service's AccountStore).
-func (h *Harness) CallAccount(accountID, callID, resourceType, resourceID, method string, args any) arp.ResultPayload {
+// Call invokes a method as the given account (the role is resolved from the
+// account's resource list in the service's AccountStore). The first argument
+// is the account id (formerly the agent id; core injects account ids into
+// invokes and never sends agent ids).
+func (h *Harness) Call(accountID, callID, resourceType, resourceID, method string, args any) arp.ResultPayload {
 	raw, _ := json.Marshal(args)
 	return h.Server.DispatchAccount(arp.Caller{}, callID, accountID, resourceType, resourceID, method, raw, "", 0)
 }
 
+// CallNoAccount invokes with no account id (all role-requiring methods are
+// forbidden; useful to assert that unescorted calls cannot reach handlers).
+func (h *Harness) CallNoAccount(callID, resourceType, resourceID, method string, args any) arp.ResultPayload {
+	raw, _ := json.Marshal(args)
+	return h.Server.Dispatch(arp.Caller{}, callID, resourceType, resourceID, method, raw, "", 0)
+}
+
 // CallRaw is Call with already-encoded JSON args.
-func (h *Harness) CallRaw(_ string, callID, rt, rid, method string, raw json.RawMessage) arp.ResultPayload {
-	return h.Server.Dispatch(arp.Caller{}, callID, rt, rid, method, raw, "", 0)
+func (h *Harness) CallRaw(accountID, callID, rt, rid, method string, raw json.RawMessage) arp.ResultPayload {
+	return h.Server.DispatchAccount(arp.Caller{}, callID, accountID, rt, rid, method, raw, "", 0)
 }
 
 // Events returns emitted events.

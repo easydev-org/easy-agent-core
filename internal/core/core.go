@@ -90,50 +90,6 @@ func (c *Core) Start() {
 	go c.wakeLoop()
 	go c.scanLoop()
 	go c.loadServices()
-	go c.migrateGrantsToAccounts()
-}
-
-// migrateGrantsToAccounts converts legacy resource_grants rows into per-
-// (agent, service) accounts (one account per pair) holding the granted
-// resources. Idempotent; runs once manifests are loaded.
-func (c *Core) migrateGrantsToAccounts() {
-	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
-	defer cancel()
-	// wait briefly for manifests (loaded asynchronously)
-	for i := 0; i < 50; i++ {
-		c.mu.Lock()
-		n := len(c.svc)
-		c.mu.Unlock()
-		if n > 0 {
-			break
-		}
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	serviceOf := map[string]string{}
-	c.mu.Lock()
-	for id, m := range c.svc {
-		for _, rt := range m.ResourceTypes {
-			if serviceOf[rt.Type] == "" {
-				serviceOf[rt.Type] = id
-			}
-		}
-	}
-	c.mu.Unlock()
-	if len(serviceOf) == 0 {
-		return
-	}
-	n, err := c.db.MigrateGrantsToAccounts(ctx, serviceOf)
-	if err != nil {
-		slog.Warn("migrate grants to accounts", "err", err)
-		return
-	}
-	if n > 0 {
-		slog.Info("migrated legacy grants to accounts", "resources", n)
-	}
 }
 
 func (c *Core) Stop() { c.cancel() }
@@ -349,8 +305,7 @@ func (c *Core) runResourceTool(ctx context.Context, agentID string, args map[str
 			}
 			out = append(out, map[string]any{"service_id": bd.ServiceID, "account_id": bd.AccountID, "resources": res})
 		}
-		grants, _ := c.db.ListGrants(ctx, agentID)
-		b, _ := json.Marshal(map[string]any{"accounts": out, "grants": grants})
+		b, _ := json.Marshal(map[string]any{"accounts": out})
 		return string(b), false, false
 	case "request":
 		return c.createResourceRequest(ctx, agentID, args)
@@ -502,7 +457,7 @@ type visibleResource struct {
 // listVisible returns the resources/methods the agent can use: for each
 // service the agent has an account on, the resources cached on that account
 // (the provider's account store is the source of truth; core caches the list
-// it manages) plus any legacy grants not yet migrated.
+// it manages).
 func (c *Core) listVisible(ctx context.Context, agentID, filter string) []visibleResource {
 	lang := "en"
 	if a, aerr := c.db.GetAgent(ctx, agentID); aerr == nil {
@@ -525,7 +480,6 @@ func (c *Core) listVisible(ctx context.Context, agentID, filter string) []visibl
 		svc, rt, rid, role, scope string
 	}
 	var holds []held
-	covered := map[string]bool{}
 	for _, b := range bindings {
 		if b.AccountID == "" {
 			continue
@@ -536,24 +490,6 @@ func (c *Core) listVisible(ctx context.Context, agentID, filter string) []visibl
 				continue
 			}
 			holds = append(holds, held{b.ServiceID, r.ResourceType, r.ResourceID, r.Role, r.Scope})
-			covered[b.ServiceID+"|"+r.ResourceType+"|"+r.ResourceID] = true
-		}
-	}
-	// legacy grants (not yet migrated to accounts)
-	grants, _ := c.db.ListGrants(ctx, agentID)
-	for _, g := range grants {
-		if !g.Active || (g.ExpiresAt != nil && g.ExpiresAt.Before(time.Now())) {
-			continue
-		}
-		for _, m := range svcs {
-			if !manifestHasType(m, g.ResourceType) {
-				continue
-			}
-			key := m.ServiceID + "|" + g.ResourceType + "|" + g.ResourceID
-			if covered[key] {
-				continue
-			}
-			holds = append(holds, held{m.ServiceID, g.ResourceType, g.ResourceID, g.Role, g.Scope})
 		}
 	}
 	var out []visibleResource
@@ -594,18 +530,6 @@ func (c *Core) listVisible(ctx context.Context, agentID, filter string) []visibl
 		out = []visibleResource{}
 	}
 	return out
-}
-
-func manifestHasType(m arp.Manifest, rt string) bool {
-	if rt == "*" {
-		return true
-	}
-	for _, r := range m.ResourceTypes {
-		if r.Type == rt {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *Core) resourceServiceURL(serviceID string) string {

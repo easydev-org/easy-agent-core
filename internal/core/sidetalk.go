@@ -16,7 +16,7 @@ import (
 // Sidetalk: a side-channel question about an agent's work.
 //
 // It reuses the agent's message chain (snapshot of the tip at creation time)
-// as the conversation context, but it is NOT an agent: no mailbox, no grants,
+// as the conversation context, but it is NOT an agent: no mailbox, no accounts,
 // no tools except `report`. It runs independently and never touches the agent's
 // chain, online/activity state, inbox or plan. The only write is its own
 // sidetalk record (question, status, report, audit trail of its steps).

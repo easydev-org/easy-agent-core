@@ -54,7 +54,7 @@ func (c *Core) addAccountResource(ctx context.Context, agentID, serviceID, resou
 	}, serviceID); err != nil {
 		return "", err
 	}
-	// Update the core read cache + legacy grants table (transition fallback).
+	// Update the core read cache (provider is the source of truth).
 	var exp *time.Time
 	if ttl > 0 {
 		t := time.Now().Add(time.Duration(ttl) * time.Second)
@@ -64,7 +64,6 @@ func (c *Core) addAccountResource(ctx context.Context, agentID, serviceID, resou
 		AccountID: accountID, ServiceID: serviceID, ResourceType: resourceType, ResourceID: resourceID,
 		Role: role, Scope: scope, ExpiresAt: exp,
 	})
-	_ = c.db.Grant(ctx, store.Grant{AgentID: agentID, ResourceType: resourceType, ResourceID: resourceID, Method: "*", Role: role, Scope: scope, ExpiresAt: exp})
 	return accountID, nil
 }
 
@@ -113,17 +112,10 @@ func (c *Core) removeAccountResource(ctx context.Context, agentID, serviceID, re
 	if aid == "" {
 		return false, nil
 	}
-	if err := c.publishProvision(ctx, arp.ProvisionArgs{
-		RequestID:    "admin_" + newID16(),
-		AccountID:    aid,
-		ResourceType: resourceType,
-		ResourceID:   resourceID,
-		DecidedBy:    "admin",
-	}, serviceID); err != nil {
+	if err := c.publishDeprovision(ctx, serviceID, aid, resourceType, resourceID); err != nil {
 		return false, err
 	}
 	removed, _ := c.db.RemoveAccountResource(ctx, aid, resourceType, resourceID)
-	_, _ = c.db.RevokeGrants(ctx, agentID, resourceType, resourceID)
 	return removed, nil
 }
 
@@ -168,27 +160,6 @@ func (c *Core) publishDeprovision(ctx context.Context, svcID, accountID, rt, rid
 		_ = c.arp.nc.FlushTimeout(time.Second)
 	}
 	return err
-}
-
-// publishProvisionRole is kept for the legacy github child-resource path and
-// tests: it adds a resource to an account (or removes it for "deprovision").
-func (c *Core) publishProvisionRole(ctx context.Context, svcID, kind, rt, rid, role, scope string, ttl int) error {
-	if c.arp == nil {
-		return nil
-	}
-	// Resolve which account(s) hold/should hold this resource: when acting from
-	// a called invocation the caller passes an explicit account elsewhere; this
-	// legacy helper registers a fresh account when none is known.
-	if kind == "deprovision" {
-		rows, _ := c.db.AccountsHoldingResource(ctx, rt, rid)
-		for _, r := range rows {
-			if r.ServiceID == svcID || r.ServiceID == "" {
-				_ = c.publishDeprovision(ctx, svcID, r.AccountID, rt, rid)
-			}
-		}
-		return nil
-	}
-	return nil
 }
 
 // handleAccountsRoutes handles the admin account + binding HTTP API:
@@ -303,12 +274,6 @@ func (c *Core) handleAccounts(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			removed, _ := c.db.RemoveAccountResource(ctx, aid, rt, rid)
-			// Also revoke legacy grants for the agents bound to this account
-			if agents, _ := c.db.AgentsForAccount(ctx, svcID, aid); len(agents) > 0 {
-				for _, a := range agents {
-					_, _ = c.db.RevokeGrants(ctx, a, rt, rid)
-				}
-			}
 			if err := c.publishDeprovision(ctx, svcID, aid, rt, rid); err != nil {
 				slog.Warn("deprovision publish", "err", err)
 			}

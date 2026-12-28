@@ -11,7 +11,7 @@
 
 | 参与方 | 职责 |
 |---|---|
-| **core** | 唯一编排者：平台绑定（`agent_accounts`：`(agent, service) → account` 严格 1:1，账号/资源由 provider 权威维护，core 保留读缓存）、把 Agent 的 `invoke` 转成 `Invoke`、路由到资源、关联 `call_id`、校验目标 Agent 权限、把 `Result/Event` 投入 Agent 信箱（`agent.inbox.<agent>`）、唤醒、写 agent 消息链 |
+| **core** | 唯一编排者：平台绑定（`agent_accounts`：`(agent, service) → account` 严格 1:1，账号/资源由 provider 权威维护，core 保留读缓存；无其他 grant 表）、把 Agent 的 `invoke` 转成 `Invoke`、路由到资源、关联 `call_id`、校验目标 Agent 权限、把 `Result/Event` 投入 Agent 信箱（`agent.inbox.<agent>`）、唤醒、写 agent 消息链 |
 | **资源服务（provider）** | 声明 manifest；订阅自己的 `invoke`/`cancel` 主题；按资源实例维护状态；执行方法；发布 `ack`/`progress`/`result`/`event`；执行资源侧 RBAC（`ctx.Caller` + `required_role`）；上传/下载文件走文件 API |
 | **Agent** | 只通过 4 个原生工具与 core 交互（`todo`/`report`/`resource`/`invoke`/`ask`）；永远不直接与资源服务通信 |
 | **文件服务** | 公开、无鉴权；`file code` 即凭证；上传返回 `file code`，凭 code 下载；支持 HTTP Range |
@@ -398,7 +398,7 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 
 复用 5.1–5.6 的信封与错误结构；provider 侧用 SDK `arp.Provision(svc, rt, func(ctx, ProvisionArgs) (ProvisionResult, *Error))` + `arp.Deprovision(svc, rt, ...)`。SDK 默认把 `(account_id, resource_type, resource_id) → role/scope/ttl` 记入 `Options.AccountStore`（默认内存实现，可替换为持久化实现）；handler 通过 `ctx.AccountID`（不透明）与 `ctx.Role`（provider 按账号资源列表解析）工作。
 
-> 旧协议中的 `requested_by`（曾泄露 agent_id）、`resource_id → role` 全局映射、`resource_grants` 平台授权表均为过渡兼容保留：启动时 core 会把现有 `resource_grants` 迁移为按 `(agent, service)` 的账号 + 资源（幂等）；`POST/DELETE /v1/grants` 作为兼容壳转发到账号模型；无 `account_id` 的旧 invoke 仍回退到旧的 `RoleStore`。
+> 旧协议里的 `requested_by`、`resource_id → role` 全局映射、`resource_grants` 授权表、`/v1/grants` API 与 SDK `RoleStore` 均已**彻底移除**：账号（provider 侧 `AccountStore`）与 `(agent, service) → account` 绑定是唯一的权限模型。
 
 ### 7.1.3 请求/批准数据模型（core）
 - `resource_requests(id, agent_id, resource_type, resource_id?, reason, requested_scope, requested_ttl, status: pending|approved|denied|provisioning|active|failed|cancelled|expired, decided_by, decided_at, result, created_at)`。

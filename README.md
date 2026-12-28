@@ -136,11 +136,9 @@ curl -X DELETE ':8080/v1/accounts/workspace-res/<account_id>/resources?resource_
 curl -X DELETE :8080/v1/agents/a1/accounts/workspace-res
 ```
 
-The legacy `POST /v1/grants` / `DELETE /v1/grants` API still works as a compatibility shim:
-it adds/removes the resource on the agent's account (creating the account if needed), and
-`resource(action=list)` shows account resources plus any not-yet-migrated legacy grants.
-Existing `resource_grants` rows are migrated at startup into per-`(agent, service)`
-accounts holding the granted resources (idempotent).
+There is no separate grant table: `resource(action=list|status)` shows the resources cached
+on the agent's accounts, and account resources are the only source of truth for visibility.
+
 
 ## Resource request → approval → provisioning
 
@@ -187,7 +185,7 @@ Svelte 5 + Tailwind v4 SPA (same stack as the old webui, new data layer for the 
 - Resource types: `github.repo/<owner>/<repo>[#<scope>]` (role = maintainer|developer|watcher carried by the resource id and remembered by the provider via provisioning), child resources `github.branch/<owner>/<repo>/<branch>` and `github.pr/<owner>/<repo>/<number>` (auto-granted to the creator by the core when the method returns `branch_resource_id` / `pr_resource_id`), and per-agent subscription resources `github.repo/...#<name>-events`.
 - Roles: **watcher** read-only, watches `protected_branch_updated`, `tag_created`, `branch_protection_changed`; **developer** covers watcher, own branches/PRs/actions (`create_branch`, `push_commits` on own branch resource, `open_pr`/`update_pr`/`comment_pr`/`close_pr`, `run_action` on non-protected refs, `cancel_action`), cannot tag/push protected/merge; **maintainer** everything except pushing protected branches or others' branch resources; can `merge_pr`, `create_tag`/`delete_tag`, `review_pr`, `delete_branch` (any non-protected), `run_action` any ref.
 - `run_action` triggers the workflow, polls until `completed` (no webhook) and returns the conclusion (`Result`), emitting `action_run_queued/in_progress/completed` events.
-- Background poller (interval `-poll`, default 2s in dev) diffs branches/tags/protection/PRs/runs and emits events on the repository resource id; the core routes them by `resource_id` grants (scoped `#...` grants of the same repo, wildcard, or maintainer parent grants for child resources). No webhook needed.
+- Background poller (interval `-poll`, default 2s in dev) diffs branches/tags/protection/PRs/runs and emits events on the repository resource id / account ids; the core maps `account_id → agent_id` via bindings and delivers to the bound agents. No webhook needed.
 - Dev: `./github-res -addr :8091 -nats nats://127.0.0.1:4222 -seed 'easydev-org/easy-agent:main:main,release/*'`; admin HTTP: `POST /v1/seed` and `POST /v1/mutate` (`push`/`tag`/`untag`) to simulate external GitHub changes.
 
 ## Core API (prototype)
