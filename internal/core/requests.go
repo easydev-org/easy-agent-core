@@ -157,6 +157,8 @@ func (c *Core) handleResourceRequests(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 500, map[string]any{"error": aerr.Error()})
 			return
 		}
+		_ = c.db.SetResourceRequestRoleScope(ctx, id, role, scope)
+		req.Role, req.Scope = role, scope
 		if err := c.db.SetResourceRequestStatus(ctx, id, "provisioning", body.DecidedBy, "", ""); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return

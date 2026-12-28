@@ -723,6 +723,13 @@ func (s *Store) SetResourceRequestStatus(ctx context.Context, id, status, decide
 	return err
 }
 
+// SetResourceRequestRoleScope records the effective role/scope chosen by the
+// approver on the request row (so provision_result caches the right role).
+func (s *Store) SetResourceRequestRoleScope(ctx context.Context, id, role, scope string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE resource_requests SET role=?, scope=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, role, scope, id)
+	return err
+}
+
 // SetLanguage sets the agent's working language ("zh" | "en").
 func (s *Store) SetLanguage(ctx context.Context, agentID, lang string) error {
 	if lang != "zh" && lang != "en" {
