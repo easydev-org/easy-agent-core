@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"github.com/easydev-org/easy-agent-core/arp"
 	"github.com/easydev-org/easy-agent-core/internal/mq"
 	"github.com/easydev-org/easy-agent-core/internal/store"
-	"github.com/nats-io/nats.go"
 )
 
 // createResourceRequest implements resource(action=request): store a pending
@@ -148,27 +146,31 @@ func (c *Core) handleResourceRequests(w http.ResponseWriter, r *http.Request) {
 		if ttl == 0 {
 			ttl = req.TTLSeconds
 		}
-		var exp *time.Time
-		if ttl > 0 {
-			t := time.Now().Add(time.Duration(ttl) * time.Second)
-			exp = &t
+		svcID := c.serviceIDForType(req.ResourceType)
+		if svcID == "" {
+			writeJSON(w, 400, map[string]any{"error": "no resource service for type " + req.ResourceType})
+			return
 		}
-		if err := c.db.Grant(ctx, store.Grant{AgentID: req.AgentID, ResourceType: req.ResourceType, ResourceID: rid,
-			Method: "*", Role: role, Scope: scope, ExpiresAt: exp}); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
+		// Ensure the agent has an account on this service (create + bind if not).
+		accountID, aerr := c.ensureAccountForAgent(ctx, req.AgentID, svcID)
+		if aerr != nil {
+			writeJSON(w, 500, map[string]any{"error": aerr.Error()})
 			return
 		}
 		if err := c.db.SetResourceRequestStatus(ctx, id, "provisioning", body.DecidedBy, "", ""); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
-		// Ask the provider to register/provision the instance (NATS ARP).
-		if err := c.publishProvision(ctx, req, rid, body.DecidedBy, role, scope, ttl); err != nil {
+		// Ask the provider to add the resource to the account (NATS ARP).
+		if err := c.publishProvision(ctx, arp.ProvisionArgs{
+			RequestID: id, AccountID: accountID, ResourceType: req.ResourceType, ResourceID: rid,
+			Role: role, Scope: scope, TTLSeconds: ttl, DecidedBy: body.DecidedBy,
+		}, svcID); err != nil {
 			_ = c.db.SetResourceRequestStatus(ctx, id, "failed", body.DecidedBy, "", err.Error())
 			writeJSON(w, 500, map[string]any{"error": "provision publish failed: " + err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]any{"status": "provisioning", "request_id": id, "resource_id": rid})
+		writeJSON(w, 200, map[string]any{"status": "provisioning", "request_id": id, "resource_id": rid, "account_id": accountID})
 	case "deny":
 		reason := body.Reason
 		if reason == "" {
@@ -185,35 +187,6 @@ func (c *Core) handleResourceRequests(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// publishProvision sends agent.res.<sid>.provision with the provision payload.
-func (c *Core) publishProvision(ctx context.Context, req store.ResourceRequest, resourceID, decidedBy, role, scope string, ttl int) error {
-	if c.arp == nil {
-		return fmt.Errorf("arp bridge not started")
-	}
-	svcID := c.serviceIDForType(req.ResourceType)
-	if svcID == "" {
-		return fmt.Errorf("no resource service for type %s", req.ResourceType)
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"op": "provision", "request_id": req.ID, "resource_type": req.ResourceType, "resource_id": resourceID,
-		"role": role, "scope": scope, "ttl_seconds": ttl,
-		"requested_by": req.AgentID, "decided_by": decidedBy,
-	})
-	env := arp.Envelope{Protocol: arp.Version, Type: "provision", MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),
-		ServiceID: svcID, CallID: req.ID, Payload: payload, DedupKey: "provision:" + req.ID}
-	b, _ := json.Marshal(env)
-	msg := &nats.Msg{Subject: "agent.res." + svcID + ".provision", Data: b,
-		Header: nats.Header{"Nats-Msg-Id": []string{env.DedupKey}}}
-	pctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_, err := c.arp.js.PublishMsg(pctx, msg)
-	if err != nil {
-		return err
-	}
-	_ = c.arp.nc.FlushTimeout(2 * time.Second)
-	return nil
-}
-
 func (c *Core) serviceIDForType(rt string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -227,29 +200,7 @@ func (c *Core) serviceIDForType(rt string) string {
 	return ""
 }
 
-// publishProvisionRole tells a provider the role (or deprovision) for a
-// resource_id. No agent identity is included.
-func (c *Core) publishProvisionRole(ctx context.Context, svcID, kind, rt, rid, role, scope string, ttl int) error {
-	if c.arp == nil {
-		return nil
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"op": kind, "resource_type": rt, "resource_id": rid, "role": role, "scope": scope, "ttl_seconds": ttl,
-	})
-	env := arp.Envelope{Protocol: arp.Version, Type: kind, MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),
-		ServiceID: svcID, Payload: payload}
-	b, _ := json.Marshal(env)
-	msg := &nats.Msg{Subject: "agent.res." + svcID + "." + kind, Data: b}
-	pctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err := c.arp.js.PublishMsg(pctx, msg)
-	if err == nil {
-		_ = c.arp.nc.FlushTimeout(time.Second)
-	}
-	return err
-}
-
-// handleProvisionResult updates the request/grant and notifies the agent.
+// handleProvisionResult updates the request/account cache and notifies the agent.
 func (b *arpBridge) handleProvisionResult(data []byte) {
 	var env arp.Envelope
 	if json.Unmarshal(data, &env) != nil {
@@ -257,20 +208,30 @@ func (b *arpBridge) handleProvisionResult(data []byte) {
 	}
 	var p struct {
 		RequestID    string          `json:"request_id"`
+		AccountID    string          `json:"account_id"`
 		ResourceType string          `json:"resource_type"`
 		ResourceID   string          `json:"resource_id"`
 		OK           bool            `json:"ok"`
 		Details      json.RawMessage `json:"details,omitempty"`
 		Error        *arp.Error      `json:"error,omitempty"`
 	}
-	if json.Unmarshal(env.Payload, &p) != nil || p.RequestID == "" {
+	if json.Unmarshal(env.Payload, &p) != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if p.RequestID == "" {
+		// Admin-initiated provision/deprovision result (no request row): the
+		// account cache was already updated by the admin API; just ignore
+		// deprovision results and don't clobber existing roles.
+		return
+	}
 	req, err := b.core.db.GetResourceRequest(ctx, p.RequestID)
 	if err != nil {
-		slog.Warn("provision_result for unknown request", "id", p.RequestID)
+		// Not a resource request (e.g. admin add/remove resource or account
+		// registration): cache was already updated by the admin API. Ignore
+		// unless it is an explicit add (no request) — still leave cache alone.
+		slog.Debug("provision_result for non-request operation", "id", p.RequestID, "account", p.AccountID)
 		return
 	}
 	if req.Status != "provisioning" && req.Status != "approved" {
@@ -279,7 +240,41 @@ func (b *arpBridge) handleProvisionResult(data []byte) {
 	if p.ResourceID == "" {
 		p.ResourceID = req.ResourceID
 	}
+	if p.AccountID == "" {
+		if svcID := b.core.serviceIDForType(req.ResourceType); svcID != "" {
+			p.AccountID, _ = b.core.db.AccountForAgent(ctx, req.AgentID, svcID)
+		}
+	}
 	if p.OK {
+		// Cache the resource on the account (provider is source of truth; this is
+		// the read model used by resource(action=list)). Preserve role/scope
+		// already recorded at approval time when the request did not carry one.
+		svcID := b.core.serviceIDForType(req.ResourceType)
+		if p.AccountID != "" {
+			_ = b.core.db.UpsertAccount(ctx, svcID, p.AccountID)
+			existing, found, _ := b.core.db.FindAccountResource(ctx, p.AccountID, req.ResourceType, p.ResourceID)
+			role, scope := req.Role, req.Scope
+			var exp *time.Time
+			if req.TTLSeconds > 0 {
+				t := time.Now().Add(time.Duration(req.TTLSeconds) * time.Second)
+				exp = &t
+			}
+			if found {
+				if role == "" {
+					role = existing.Role
+				}
+				if scope == "" {
+					scope = existing.Scope
+				}
+				if exp == nil {
+					exp = existing.ExpiresAt
+				}
+			}
+			_ = b.core.db.PutAccountResource(ctx, svcID, p.AccountID, store.AccountResource{
+				AccountID: p.AccountID, ServiceID: svcID, ResourceType: req.ResourceType, ResourceID: p.ResourceID,
+				Role: role, Scope: scope, ExpiresAt: exp,
+			})
+		}
 		_ = b.core.db.SetResourceRequestStatus(ctx, req.ID, "active", "", string(p.Details), "")
 		body, _ := json.Marshal(map[string]any{"request_id": req.ID, "ok": true, "status": "active",
 			"resource_type": req.ResourceType, "resource_id": p.ResourceID,

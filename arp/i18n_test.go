@@ -60,12 +60,11 @@ func TestI18nManifestAndCatalog(t *testing.T) {
 		t.Fatal("localized schema must drop descriptions map")
 	}
 	// handler ctx.T picks the invoke language
-	srv := arp.NewLocalServer(svc, arp.Options{RoleStore: func() *arp.MemoryRoleStore {
-		rs := arp.NewMemoryRoleStore()
-		rs.Set("demo", "d1", "admin")
-		return rs
-	}()}, nil)
-	_ = srv
+	srv := arp.NewLocalServer(svc, arp.Options{}, nil)
+	rp := srv.DispatchLang(arp.Caller{}, "c-zh", "", "zh", "demo", "d1", "greet", []byte(`{"name":"a"}`), "", 0)
+	if !rp.OK || string(rp.Result) != `{"msg":"你好 a"}` {
+		t.Fatalf("localized handler result: %+v %s", rp.Error, rp.Result)
+	}
 	if msg := (&arp.Ctx{Language: "zh"}).T("missing.key"); msg != "missing.key" {
 		t.Fatalf("missing key fallback: %q", msg)
 	}

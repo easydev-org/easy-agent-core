@@ -11,7 +11,7 @@
 
 | 参与方 | 职责 |
 |---|---|
-| **core** | 唯一编排者：平台授权（`resource_grants`）、把 Agent 的 `invoke` 转成 `Invoke`、路由到资源、关联 `call_id`、校验目标 Agent 权限、把 `Result/Event` 投入 Agent 信箱（`agent.inbox.<agent>`）、唤醒、写 agent 消息链 |
+| **core** | 唯一编排者：平台绑定（`agent_accounts`：`(agent, service) → account` 严格 1:1，账号/资源由 provider 权威维护，core 保留读缓存）、把 Agent 的 `invoke` 转成 `Invoke`、路由到资源、关联 `call_id`、校验目标 Agent 权限、把 `Result/Event` 投入 Agent 信箱（`agent.inbox.<agent>`）、唤醒、写 agent 消息链 |
 | **资源服务（provider）** | 声明 manifest；订阅自己的 `invoke`/`cancel` 主题；按资源实例维护状态；执行方法；发布 `ack`/`progress`/`result`/`event`；执行资源侧 RBAC（`ctx.Caller` + `required_role`）；上传/下载文件走文件 API |
 | **Agent** | 只通过 4 个原生工具与 core 交互（`todo`/`report`/`resource`/`invoke`/`ask`）；永远不直接与资源服务通信 |
 | **文件服务** | 公开、无鉴权；`file code` 即凭证；上传返回 `file code`，凭 code 下载；支持 HTTP Range |
@@ -58,7 +58,7 @@ Agent ──tool──▶ core ──NATS Invoke──▶ resource service ─�
 
 - provider 账号：只能 `publish` `agent.res.<sid>.{manifest,ack,progress,result,event}`；只能 `subscribe` `agent.res.<sid>.{invoke,cancel}`；不能发布 `agent.inbox.*`、`agent.wake.*`、`agent.events.*`、其他 `<sid>` 的主题。
 - core 账号：订阅全部 `agent.res.*` 的结果/事件/manifest，发布全部 `agent.res.*.invoke/cancel` 与 `agent.inbox.*`/`agent.wake.*`/`agent.events.*`。
-- 这样 `caller` 字段只能由 core 注入，provider 无法伪造其他 Agent 身份；`Event.target_agents` 仍需 core 二次校验 `resource_grants` 后才投递。
+- 这样 `caller` 字段只能由 core 注入，provider 无法伪造其他 Agent 身份；事件携带 `account_id`，core 按 `agent_accounts` 映射到 agent 后才投递（`target_agents` 已废弃、被忽略）。
 
 ---
 
@@ -248,7 +248,7 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 }
 ```
 
-- core 只有在：① 找到 manifest 且 `(resource_type, method)` 存在；② 平台 `resource_grants` 覆盖（resource_type、resource_id、method、scope、TTL）；③ 资源侧（若缓存了角色）不冲突，才发布 `Invoke`。否则在本地直接生成 `forbidden/withdrawn/not_found/api_changed` 结果消息进 Agent 信箱，**不发布 Invoke**。
+- core 只有在：① 找到 manifest 且 `(resource_type, method)` 存在；② 该 `(agent_id, service_id)` 绑定了账号（`agent_accounts.account_id` 非空）时，才发布 `Invoke` 并在 `InvokePayload` 注入 `account_id`。否则在本地直接生成 `forbidden/not_found/api_changed` 结果消息进 Agent 信箱，**不发布 Invoke**。资源级权限（账号是否持有该资源、角色够不够）由 provider 按账号资源列表裁决。
 - `args` 必须是 JSON object；core 先按 `params_schema` 校验，provider 收到后再校验一次（双保险），失败返回 `invalid_args`。
 - `deadline_ms` 是总预算；provider 必须在 deadline 前返回 Result（或至少返回 `error{code:"timeout"}`）；core 也会在 deadline+宽限后自己生成 timeout 结果消息。
 - 同一 `call_id` 重发必须幂等（`idempotency_key` 相同）；`attempt` 递增仅用于可观测性，不改变幂等键。
@@ -355,7 +355,7 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 
 规则：
 
-- core 收到后：① 若 `resource_id`（事件路由） 为空，查询有该资源 grant 的 Agent；② 对每个目标做平台授权校验（`resource_grants` 覆盖该资源实例；无权限则丢弃并记审计）；③ 向 `agent.inbox.<agent_id>` 写一条 `source=resource, kind=event` 消息（payload 含 event_type、resource、body），并 `wake`。
+- core 收到后：按事件的 `account_id`/`account_ids`（provider 缺省时查账号资源读缓存）找到持有该资源的账号；用 `agent_accounts` 把每个 `(service_id, account_id)` 映射到绑定的 agent；向每个目标 `agent.inbox.<agent_id>` 写一条 `source=resource, kind=event` 消息（payload 含 event_type、resource、body），并 `wake`。
 - `event_id` 幂等：core 以 `(service_id,event_id)` 或 `dedup_key` 去重；provider 可用 `Nats-Msg-Id=event:<event_id>`。
 - 常见事件类型建议：`tag_published`、`branch_updated`、`pr_review_requested`、`issue_assigned`、`artifact_published`、`role_changed`、`resource_status`、`group.message`。
 - 目标投递顺序：按发出顺序对待同一目标；允许跨事件乱序（Agent 上下文按消息 seq 排序）。
@@ -375,95 +375,116 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 
 ---
 
-## 7.1 资源申请 → 前端批准 → 资源侧落地（request / approval / provision 流程）
+## 7.1 账号模型（account）：申请 → 批准 → provision 流程
 
-**目标**：Agent 发现缺一个资源（例如 workspace、github repo、chrome session）时，不是自己去 DB/资源服务建，而是发起申请 → 用户/管理员在前端批准 → core 授予 grant → core 通知资源服务做 provisioning（登记/创建该资源实例，留下资源信息）→ 结果作为消息回到 Agent。
+**两层权限模型**：
+
+1. **平台绑定（core）**：每个 `(agent_id, service_id)` 严格绑定到**恰好一个** `account_id`（可为空/未绑定）。`agent_accounts(agent_id, service_id, account_id NULL)`：没有 account → core 本地直接拒绝 invoke（`forbidden`）。core 生成 `account_id`，并通过调用 provider 的 provision 接口“注册”账号（注册语义：provider 只知道 `account_id`，**永远不知道 agent_id**）。
+2. **资源级权限（provider）**：每个资源服务维护 **账号（account）**，一个账号持有多个资源 `(resource_type, resource_id, role, scope?, expires_at?)`。provider 是账号及其资源列表的事实来源；`invoke` 时 core 把 `account_id` 注入 `InvokePayload`（和 `lang` 一样，不是 agent 参数、不是会话状态），provider 按 `account_id` 找到账号，再在账号的资源列表里查找 `(resource_type, resource_id)`，用该资源的 role 判断方法 `required_role`。管理员可随时在账号上增删资源。
+3. **共享**：两个 agent 共享同一个 workspace = 两个 account 各自持有一个相同的 `resource_id`（角色可不同）；从其中一个账号移除资源不影响另一个账号。
 
 ### 7.1.1 参与方与职责
 - **Agent**：调 `resource(action=request, resource_type, resource_id?, reason, scope, ttl?)`（同步只读动作，不终结本轮；返回一个 `request_id`，本轮可继续或结束）。之后等待消息，不轮询。
-- **core**：校验申请（类型存在于 manifest、参数合法、agent 已在线的 tenant/身份等）→ 落库 `resource_requests(status=pending)` → 向前端广播审批事件；管理员批准时：写 `resource_grants` → 通过 NATS 通知资源服务 **provision**（如果该资源实例还不存在/需要登记）→ 把结果作为 `source=system, kind=request_result` 消息投入申请 Agent 的信箱并唤醒；拒绝时同样通知并在信箱里返回 `denied`。
-- **前端/审批人**：收到 `resource.request.created` 事件，展示申请（谁、什么资源、理由、scope/ttl）；调用核心 `POST /v1/resource-requests/{id}/approve`（可指定 `resource_id`、role、scope、ttl）或 `/deny`。可在 UI 中改 scope/ttl。
-- **Resource Service**：通过 NATS 订阅 `agent.res.<sid>.provision`（core → provider）执行 provisioning：把该资源实例登记到自己的状态（worker 侧记录 `resource_id`、owner agent 等）；完成后发 `agent.res.<sid>.provision_result`（可复用 result subject + `call_id`）或通过普通 `event` 回报。**资源服务不接触 core DB、不接触前端**。
+- **core**：校验申请（类型存在于 manifest、参数合法）→ 落库 `resource_requests(status=pending)` → 向前端广播审批事件；管理员批准时：确保该 agent 在该服务上有账号（不存在则生成 `account_id`、写入绑定并注册）→ 通过 NATS 通知资源服务 **provision**（`account_id + resource`，把资源加入账号）→ 把结果作为 `source=system, kind=request_result` 消息投入申请 Agent 的信箱并唤醒；拒绝时同样通知并在信箱里返回 `denied`。
+- **前端/审批人**：调用核心 `POST /v1/resource-requests/{id}/approve`（可指定 `resource_id`、role、scope、ttl）或 `/deny`。也可直接管理账号：`PUT/DELETE /v1/agents/{agent}/accounts/{service}`、`POST/DELETE /v1/accounts/{service}/{account_id}/resources`。
+- **Resource Service**：通过 NATS 订阅 `agent.res.<sid>.provision` / `.deprovision`，维护账号 → 资源列表（SDK 的 `AccountStore`；资源实体的生命周期仍归 provider），完成后发 `agent.res.<sid>.provision_result`。**资源服务不接触 core DB、不接触前端、不接触 agent_id**。
 
-### 7.1.2 NATS 主题（新增）
+### 7.1.2 NATS 主题
 | 主题 | 方向 | 用途 |
 |---|---|---|
-| `agent.res.<sid>.provision` | core→provider（JetStream，durable `provision_<sid>`） | core 在批准后要求 provider 登记/创建资源实例并写入该实例的角色（provider 记住 `resource_id → role`）：`{op:"provision", request_id, resource_type, resource_id, role?, scope?, ttl?, metadata}`（**不带 owner_agent/agent_id**） |
-| `agent.res.<sid>.deprovision` | core→provider | 撤回/过期时通知 provider 清理实例（`{op:"deprovision", request_id, resource_type, resource_id}`） |
-| `agent.res.<sid>.provision_result` | provider→core | `{request_id, resource_type, resource_id, ok, details, error?}`，core 据此更新 `resource_requests` 与 grant 状态 |
+| `agent.res.<sid>.provision` | core→provider（JetStream，durable `provision_<sid>`） | 把资源加入账号 / 注册账号：`{request_id?, account_id?, resource_type, resource_id, role?, scope?, ttl_seconds?, decided_by?}`。`account_id` 为空表示由 provider 新建账号并在 `provision_result` 返回 `account_id`；core 正常总是先自己生成 `account_id`。**不带 agent_id/owner_agent** |
+| `agent.res.<sid>.deprovision` | core→provider | 从账号移除资源：`{request_id?, account_id, resource_type, resource_id}`（账号本身保留） |
+| `agent.res.<sid>.provision_result` | provider→core | `{request_id?, account_id, resource_type, resource_id, ok, details?, error?}` |
 
-复用 5.1–5.6 的信封与错误结构；provider 侧用 SDK 增加 `provision` handler（`arp.TypedMethod` 类似，或专门的 `svc.Provision(func(ctx, ProvisionArgs) (ProvisionResult, *Error))`）。
+复用 5.1–5.6 的信封与错误结构；provider 侧用 SDK `arp.Provision(svc, rt, func(ctx, ProvisionArgs) (ProvisionResult, *Error))` + `arp.Deprovision(svc, rt, ...)`。SDK 默认把 `(account_id, resource_type, resource_id) → role/scope/ttl` 记入 `Options.AccountStore`（默认内存实现，可替换为持久化实现）；handler 通过 `ctx.AccountID`（不透明）与 `ctx.Role`（provider 按账号资源列表解析）工作。
+
+> 旧协议中的 `requested_by`（曾泄露 agent_id）、`resource_id → role` 全局映射、`resource_grants` 平台授权表均为过渡兼容保留：启动时 core 会把现有 `resource_grants` 迁移为按 `(agent, service)` 的账号 + 资源（幂等）；`POST/DELETE /v1/grants` 作为兼容壳转发到账号模型；无 `account_id` 的旧 invoke 仍回退到旧的 `RoleStore`。
 
 ### 7.1.3 请求/批准数据模型（core）
-- `resource_requests(id, agent_id, resource_type, resource_id?, reason, requested_scope, requested_ttl, status: pending|approved|denied|provisioning|active|failed|cancelled|expired, decided_by, decided_at, grant_id?, provision_call_id?, result, created_at)`。
-- 申请状态流转：`pending` →（批准）`approved` →（发 provision）`provisioning` →（provider ok）`active`；失败 → `failed`；拒绝 → `denied`；用户撤回/过期 → `deprovision` + `expired/revoked`。
-- **批准后立即写 grant 吗？** 建议：写 grant 时带 `active=false` 等 provision 完成再 `active=true`；或先 provision 成功后写 grant。prototype 简化：批准时先写 grant（带 `request_id`），provider 失败则撤销并回报 `failed`。
+- `resource_requests(id, agent_id, resource_type, resource_id?, reason, requested_scope, requested_ttl, status: pending|approved|denied|provisioning|active|failed|cancelled|expired, decided_by, decided_at, result, created_at)`。
+- `agent_accounts(agent_id, service_id, account_id NULL, created_at, updated_at)` — PK `(agent_id, service_id)`，严格 1:1。
+- `accounts(account_id, service_id, created_at, updated_at)` 与 `account_resources(account_id, resource_type, resource_id, role, scope, expires_at, ...)` — core 侧的账号/资源**读缓存**（事实来源是 provider 的账号存储；管理员通过 core 的账号 API 增删资源时同步更新缓存并下发 provision/deprovision）。
+- 申请状态流转：`pending` →（批准）`provisioning` →（provider ok）`active`；失败 → `failed`；拒绝 → `denied`。
 
-### 7.1.4 前端 API（core HTTP，原型）
-- `GET /v1/resource-requests?status=pending` → 列表（含 agent 名、理由、scope、ttl）。
-- `POST /v1/resource-requests/{id}/approve` body `{resource_id?, role?, scope?, ttl?}` → 200 `{status:"approved"|"provisioning"}`。
+### 7.1.4 前端 API（core HTTP）
+- `GET /v1/resource-requests?status=pending` → 列表。
+- `POST /v1/resource-requests/{id}/approve` body `{resource_id?, role?, scope?, ttl?}` → 200 `{status:"provisioning", request_id, resource_id, account_id}`。
 - `POST /v1/resource-requests/{id}/deny` body `{reason?}` → 200。
-- 实时事件（可走 SSE `GET /v1/events` 或轮询）：`resource.request.created` / `resource.request.decided` / `resource.request.active` / `resource.request.failed`。
-- 管理员也可以主动预先 provision 一个实例并 grant（无 request），走同一 provision 机制。
+- `GET /v1/agents/{agent}/accounts` → 绑定列表（含各账号缓存的资源）。
+- `PUT /v1/agents/{agent}/accounts/{service}` body `{account_id?}` → 绑定到指定账号；未提供 `account_id` 则生成新 `account_id` 并注册。
+- `DELETE /v1/agents/{agent}/accounts/{service}` → 解绑（此后该服务 invoke 被拒）。
+- `GET /v1/accounts?service=<sid>` / `GET /v1/accounts/{service}/{account_id}/resources` → 账号及资源。
+- `POST /v1/accounts/{service}/{account_id}/resources` body `{resource_type, resource_id, role?, scope?, ttl_seconds?}` → 加资源（发 provision）。
+- `DELETE /v1/accounts/{service}/{account_id}/resources?resource_type=&resource_id=` → 删资源（发 deprovision）。
 
 ### 7.1.5 资源服务侧 SDK 支持
 ```go
-arp.Provision(svc, rt, func(ctx *arp.Ctx, a ProvisionArgs) (ProvisionResult, *arp.Error) {
-    // remember resource_id → role in provider state (no agent identity); may cold-start state
-    return ProvisionResult{ResourceID: a.ResourceID, Details: map[string]any{...}}, nil
+svc := arp.New("workspace-res", "0.0.1")
+// ... resource types/roles/methods ...
+arp.Provision(svc, "workspace", func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
+    // a.AccountID (opaque) + a.ResourceID + a.Role; the SDK records the
+    // resource on the account's list (creating the account if a.AccountID is empty).
+    return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{...}}, nil
 })
+arp.Deprovision(svc, "workspace", func(ctx *arp.Ctx, a arp.ProvisionArgs) *arp.Error {
+    // SDK already removed (a.ResourceType, a.ResourceID) from a.AccountID
+    return nil
+})
+srv := arp.NewServer(svc, arp.Options{AccountStore: myPersistentAccountStore})
 ```
-SDK 订阅 `provision`/`deprovision`（durable consumer），按 `request_id` 幂等，调用 handler，发 `provision_result`；param schema 与 manifest 一起声明（或固定结构）。
-workspace 例子：批准 `workspace ws-123` 时 provider 在 `vms` 中登记 owner=`agent`（不立即启动 VM，首次 invoke 时冷启动）；`deprovision` 时停止并删除/保留磁盘按策略。
+- 方法 handler：`ctx.AccountID` 是 core 注入的账号 id，`ctx.Role` 是 provider 从该账号资源列表解析出的、针对 `ctx.Resource` 的角色；`ctx.Resource` 不在账号资源列表 → SDK 在调用 handler 前返回 `forbidden`（`details.denied_by=resource`）。
+- 事件：`srv.NotifyEvent(ctx, rt, rid, evType, payload)` 自动带上持有该资源的 `account_ids`（也可显式传目标 `account_id`）；core 用 `account_id → agent_id` 绑定表投递到对应 agent 信箱。
+- 测试：`srv.DispatchAccount(caller, callID, accountID, rt, rid, method, args, idemKey, deadlineMS)`；`srv.DispatchProvision(ProvisionArgs{...})` 走同一账号逻辑。
+- workspace 例子：批准 `workspace ws-123` 时把 `ws-123` 记到账号资源列表（不立即启动 VM，首次 invoke 时冷启动）；`deprovision` 只从账号资源列表移除，不删磁盘/VM（显式 `delete` 才删，且另一个账号可能仍持有同一 workspace）。
 
 ### 7.1.6 时序
 ```
-Agent --resource(request)--> core: 校验 → 写 resource_requests(pending) → SSE resource.request.created
-用户前端: 显示 → 点击 Approve (POST /v1/resource-requests/{id}/approve) → core
-core: 写 resource_grants(active) → 发 NATS agent.res.<sid>.provision → 状态 provisioning
-provider: 收 provision → 在自身状态登记资源实例(resource_id → role) → 发 provision_result(ok)
-core: 状态 active → 把 {request_id, resource_id, ok, message:"approved and provisioned"} 投入 Agent 信箱 → wake
-Agent: 新消息 → resource(get/list) 确认 → invoke 调用资源
+Agent --resource(request)--> core: 校验 → 写 resource_requests(pending)
+用户前端: POST /v1/resource-requests/{id}/approve → core
+core: ensure account(agent, service)（生成 account_id、写绑定、注册）→ 发 NATS agent.res.<sid>.provision{account_id, resource} → 状态 provisioning
+provider: 收 provision → 把资源记入账号资源列表(account_id → resource+role) → 发 provision_result{account_id, ok}
+core: 缓存资源到账号 → 状态 active → 把 {request_id, resource_id, ok, message} 投入 Agent 信箱 → wake
+Agent: 新消息 → resource(get/list) 确认 → invoke{account_id 由 core 注入} → provider 按账号资源列表判权
 ```
 拒绝：`denied` → `{ok:false, error:{code:"forbidden", details:{reason}}}` 消息进 Agent 信箱，Agent 可改申请或 `report`。
-超时/撤回：approve 后可带 TTL，到期 core 发 `deprovision` 并撤 grant，通知 Agent。
+超时/撤回：管理员 `DELETE /v1/accounts/{service}/{account_id}/resources` 或解绑账号；到期 core 发 `deprovision`。
 
 ### 7.1.7 幂等与错误
 - `request` 去重：同 agent+type+resource_id 的 pending 申请唯一（重复请求返回同一个 `request_id`）。
 - 审批幂等：重复 approve/deny 返回当前状态（`conflict` 或 no-op）。
-- provision 幂等：provider 按 `request_id`/`(resource_type,resource_id)` 幂等；重复 provision 返回同一结果。
-- provider 不可用：core 标 `failed`，回滚 grant（或标 pending 重试）；Agent 收到 `unavailable` 消息，可在下一轮重新 request。
-- 安全：只有管理员身份可 approve/deny；Agent 不能自己 approve；`resource_id` 由管理员批准时确定（Agent 可请求一个建议 id，但以批准结果为准）。
+- provision 幂等：SDK 的账号记录是幂等的（`PutAccount`/`PutResource` 覆盖式）；重复 provision 返回同一 `account_id`。
+- provider 不可用：core 标 `failed`；Agent 收到 `unavailable` 消息，可在下一轮重新 request。
+- 安全：只有管理员身份可 approve/deny 或改账号；Agent 不能自己 approve；provider 只看到不透明的 `account_id`，看不到 `agent_id`。
 
 ## 7.2 资源模型：归属、状态、冻结与恢复（谁记录什么）
 
 **问题**：哪个 Agent 持有哪个资源，由谁记录？例如给 agent1 分配了两个 workspace（ws-a、ws-b），freeze 一天后 agent1 重新启动，资源服务怎么恢复？——答案是**三方各记一部分，用不可变 ID 关联；恢复靠资源服务自己的持久化 + core 的 grant 记录 + 按需冷启动**。
 
-**一句话回答**：**“某个 Agent 有哪些资源（能访问哪些资源实例）”完全由 core 的 `resource_grants` 表决定，是 core 的事实；资源服务不保存平台授权，只保存资源实体本身（磁盘/VM/session 等）及其状态。** Agent 能 `resource(list)` 看到什么、能 `invoke` 什么，只查 core 的 grant；资源服务不会自行添加/决定某个 Agent 可用哪些资源。provider 里记录的是 `resource_id → role`（实例自带角色，用于方法权限判断）；不记录 owner_agent/agent_id。
+**一句话回答（账号模型，见 7.1）**：core 只记录 **`(agent_id, service_id) → account_id` 的 1:1 绑定**（`agent_accounts`）；provider 记录 **account → 资源列表（含每个资源的 role/scope/TTL）**，并按账号资源列表判断资源级权限；provider 不知道 agent_id，core 不知道资源级角色。**资源实体与状态**（磁盘/VM/session）归 provider。core 为 `resource(list)` 保留一份账号资源的读缓存（`accounts`/`account_resources`），管理员通过 core 的账号 API 增删资源时同步更新并下发 provision/deprovision。
 
 ### 7.2.1 三方记录（单一事实来源划分）
 
 | 事实 | 记录方 | 内容 |
 |---|---|---|
-| **谁被允许用哪个资源**（授权/持有关系） | **core**（权威） | `resource_grants(agent_id, resource_type, resource_id, method, role, scope, active, expires_at)`。一个 Agent 可有多条 grant（ws-a、ws-b 两条）。由管理员分发、批准申请、撤回；Agent 自己不能改 |
-| **资源实例的实体与状态**（有没有这个实例、在跑/冻结/磁盘、会话） | **资源服务**（权威，自己的存储） | 如 workspace-res 的 `vms[resource_id]` + 磁盘 `/work/ws-data/<id>/disk.qcow2` + 元信息 `meta.json`（vcpu/mem/owner）；chrome-res 的 session 表；github-res 的 repo→安装映射。**不存平台 grant 表**，但会保存 `resource_id → role`（provision 时写入，用于方法级权限判断）；不记录 agent 身份 |
+| **谁被允许用哪个资源**（账号绑定 = core；账号资源列表 = provider） | **core** 绑定 + **资源服务** 账号存储（权威） | core：`agent_accounts(agent_id, service_id, account_id NULL)` 严格 1:1（一个账号可持有多资源 ws-a、ws-b）。provider：`account_id → [(resource_type, resource_id, role, scope?, expires_at?)]`，是资源级权限的事实来源；`invoke` 时 core 注入 `account_id`，provider 按账号资源列表判权。由管理员通过 core API 管理；Agent 自己不能改 |
+| **资源实例的实体与状态**（有没有这个实例、在跑/冻结/磁盘、会话） | **资源服务**（权威，自己的存储） | 如 workspace-res 的 `vms[resource_id]` + 磁盘 `/work/ws-data/<id>/disk.qcow2` + 元信息 `meta.json`；chrome-res 的 session 表；github-res 的 repo→安装映射。provider 记录账号 → 资源列表（SDK `AccountStore`），**不记录 agent 身份** |
 | **这次操作是谁发起、结果如何** | core `invocations` / `resource_requests` / 消息链；资源服务自己的审计日志 | `call_id, agent_id, resource_type, resource_id, method, status, result`；审计 |
 | **资源类型/方法/角色** | 资源服务 manifest（core 缓存 `resource_services`） | 方法、schema、required_role/scope、stateful、UI |
 
 要点：
-- **持有关系 = core 的 grant 表**（agent_id ↔ (type, id) 多对多，可带 TTL；支持同一 type 多个实例）。资源服务**不保存平台授权**；它只在 provision 时收到 `resource_id` 和该实例的 `role` 并记住（用于方法级权限判断），不知道属于哪个 agent；平台 grant（谁能把 Invoke 发到这个 resource_id）仍由 core 裁决。
+- **持有关系 = core 的 (agent, service) → account 绑定 + provider 的 account → resource 列表**。两个 agent 共享同一 workspace = 两个账号都持有该 `resource_id`；从其中一个账号移除不影响另一个。资源服务不接收 agent_id；core 不保存资源级 role（仅在读缓存里镜像一份以便 list）。
 - **资源实例的生命周期/状态归资源服务**（唯一能真正操作 VM/会话/磁盘的一方）。core 重启、资源服务重启、Agent 重启都不该丢：core 从 DB 恢复 grant；资源服务从自己的持久存储（磁盘目录/数据库）恢复实例。
 - **core 不记录实例的运行状态**（不缓存 running/frozen），需要时通过 `invoke(status)` 或 manifest 查询；它只记录“谁能用”和“调用过什么”。
 
 ### 7.2.2 例子：agent1 有两个 workspace，冻结一天后重新启动
 
-1. **授权**（core DB）：`resource_grants` 有两条 active：`(agent1, workspace, ws-a, workspace:write)`、`(agent1, workspace, ws-b, workspace:write)`，可能带 `expires_at`。管理员可见、可撤回。
-2. **provision 时**（如果走申请流程）：`agent.res.workspace-res.provision` 带 `resource_id` 和 `role`（不带 agent 身份）；provider 在自身存储登记 `ws-a/ws-b → role`（应落盘 `meta.json`/小 DB 以便重启保留），但不急着启动 VM（可懒启动）。
+1. **绑定**（core DB）：`agent_accounts` 有 `(agent1, workspace-res) → acc_1`；`account_resources(acc_1)` 缓存 `ws-a`、`ws-b`（provider 的账号存储里有同样两条资源 + role）。
+2. **provision 时**：`agent.res.workspace-res.provision` 带 `account_id=acc_1`、`resource_id`、`role`（不带 agent 身份）；provider 在账号 `acc_1` 的资源列表里登记 `ws-a/ws-b → role`（应落盘以便重启保留），但不急着启动 VM（可懒启动）。
 3. **运行时冻结**（provider 自己）：`reaperLoop` 到 `FreezeIdle` 后 `SIGSTOP`（state=frozen）；到 `SnapIdle` 后 `Snapshot`：sync → SIGSTOP → 杀 Firecracker 进程 → `qemu-img convert -f raw -O qcow2 disk.raw → disk.qcow2`（落盘持久化）→ state=snapshotted。**磁盘 = qcow2 是实例数据的权威**；冻结/休眠不依赖 core 或内存。
 4. **一天后 agent1 重新启动**：
-   - core 侧：`agent.online` 只是把 Agent 状态置 online、拉取信箱；**不主动通知资源服务**。Agent 要用的资源从 `resource_grants` 里还是那两条 grant → `resource(list)` 仍然列出 ws-a、ws-b（除非 TTL 过期/被撤回）。
-   - Agent（模型）对 ws-a 调 `invoke(workspace ws-a, method=exec/... 或 status)` → core 校验 grant → 经 NATS 发 Invoke 给 workspace-res。
-   - provider 收到 Invoke（按 resource_id 找实例）：
+   - core 侧：`agent.online` 只是把 Agent 状态置 online、拉取信箱；**不主动通知资源服务**。绑定和账号资源列表仍在 → `resource(list)` 仍然列出 ws-a、ws-b（除非 TTL 过期/被撤回）。
+   - Agent（模型）对 ws-a 调 `invoke(workspace ws-a, method=exec/... 或 status)` → core 检查 `(agent1, workspace-res)` 有绑定 → 注入 `account_id=acc_1` 经 NATS 发 Invoke 给 workspace-res。
+   - provider 收到 Invoke（用 `account_id` 找账号，在账号资源列表里找 `(workspace, ws-a)` 判 role；再按 resource_id 找实例）：
      - 若实例进程不在（一天后早已 snapshot+kill），`Start(ctx)` **从 provider 自己的持久磁盘/记录恢复**：`workspace.New` 读取 `/work/ws-data/ws-a/meta.json` 与 `disk.qcow2` → `ensureDisk` 看到 qcow2 已存在 → 调 `qemu-img convert -d qcow2 -O raw` 生成 raw 工作盘 → 启动 Firecracker（或以后换成 snapshot restore）→ guestd 就绪 → 执行命令。**调用方无感知**：`exec` 直接成功，文件还是冻结前的（qcow2 里）。
      - 如果一天内只有 gc/清理：不做自动删除；需显式 deprovision/过期/TTL 才删磁盘（策略可配：保留 N 天）。
    - **冷启动可被预热**：provider 可以在收到 provision 时或定期预取，但非必须；首个 Invoke 冷启动即可（恢复耗时取决于 qemu-img convert + Firecracker 启动，目前约百毫秒~秒级）。

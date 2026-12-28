@@ -2,6 +2,7 @@ package mq
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -43,4 +44,16 @@ func EmbeddedNATS(storeDir, host string, port int) (string, func(), error) {
 	}
 	url := fmt.Sprintf("nats://%s:%d", host, port)
 	return url, ns.Shutdown, nil
+}
+
+// EmbeddedNATSFreePort starts an in-process nats-server with JetStream on a
+// free loopback port (tests).
+func EmbeddedNATSFreePort(storeDir string) (string, func(), error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return EmbeddedNATS(storeDir, "127.0.0.1", port)
 }

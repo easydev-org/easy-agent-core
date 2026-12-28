@@ -197,15 +197,15 @@ func (b *arpBridge) handleResult(data []byte) {
 	if err != nil || !updated {
 		return // duplicate / already terminal
 	}
-	// Child resources (branch, PR) returned by a resource method: grant them to
-	// the calling agent automatically and tell the provider the role.
+	// Child resources (branch, PR) returned by a resource method: add them to
+	// the calling agent's account for that service automatically (provider
+	// creates/updates the account's resource list).
 	if p.OK && len(p.Result) > 0 {
 		var res map[string]any
 		if json.Unmarshal(p.Result, &res) == nil {
 			for key, typ := range map[string]string{"branch_resource_id": "github.branch", "pr_resource_id": "github.pr"} {
 				if rid, _ := res[key].(string); rid != "" {
-					_ = b.core.db.Grant(ctx, store.Grant{AgentID: inv.AgentID, ResourceType: typ, ResourceID: rid, Method: "*", Role: "developer", Scope: ""})
-					_ = b.core.publishProvisionRole(ctx, inv.ServiceID, "provision", typ, rid, "developer", "", 0)
+					_, _ = b.core.addAccountResource(ctx, inv.AgentID, inv.ServiceID, typ, rid, "developer", "", 0, "auto")
 				}
 			}
 		}
@@ -252,37 +252,89 @@ func (b *arpBridge) handleEvent(data []byte) {
 	b.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	// Events carry no target agents: route to whoever holds a grant for this
-	// resource_id (or a wildcard grant covering its type).
-	type tgt struct {
-		agentID string
-		grantID string
+	// Events carry account_id(s): core maps account_id → agent_id via the
+	// agent_accounts binding table and delivers to agent.inbox.<agent_id>.
+	// Providers that omit account ids (legacy) fall back to the read cache of
+	// account_resources; only if neither exists do we fall back to old grants.
+	svcID := env.ServiceID
+	accountIDs := append([]string(nil), p.AccountIDs...)
+	if p.AccountID != "" && !containsString(accountIDs, p.AccountID) {
+		accountIDs = append(accountIDs, p.AccountID)
 	}
-	var targets []tgt
-	grants, _ := b.core.db.ListGrants(ctx, "")
 	seen := map[string]bool{}
-	for _, g := range grants {
-		if !g.Active || (g.ExpiresAt != nil && g.ExpiresAt.Before(time.Now())) {
-			continue
+	var agents []string
+	addAgent := func(a string) {
+		if a != "" && !seen[a] {
+			seen[a] = true
+			agents = append(agents, a)
 		}
-		if g.ResourceType != "*" && g.ResourceType != p.ResourceType {
-			continue
-		}
-		if !eventGrantMatches(g.ResourceID, p.ResourceID, g.Role) {
-			continue
-		}
-		k := g.AgentID + "|" + g.ResourceID
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		targets = append(targets, tgt{agentID: g.AgentID, grantID: g.ResourceID})
 	}
-	for _, t := range targets {
+	if len(accountIDs) == 0 {
+		// Fallback 1: provider-side read cache (accounts holding this resource).
+		if rows, err := b.core.db.AccountsHoldingResource(ctx, p.ResourceType, p.ResourceID); err == nil {
+			for _, r := range rows {
+				if r.ExpiresAt != nil && r.ExpiresAt.Before(time.Now()) {
+					continue
+				}
+				if svcID == "" {
+					svcID = r.ServiceID
+				}
+				accountIDs = append(accountIDs, r.AccountID)
+			}
+		}
+	}
+	if len(accountIDs) > 0 {
+		for _, aid := range accountIDs {
+			svc := svcID
+			if svc == "" {
+				svc, _ = b.core.db.GetAccountService(ctx, aid)
+			}
+			// Map account → agents bound on that service (and, as a safety net,
+			// any binding with this account id if the service is still unknown).
+			bound, _ := b.core.db.AgentsForAccount(ctx, svc, aid)
+			if svc == "" || len(bound) == 0 {
+				all, _ := b.core.db.ListAccountBindings(ctx, "")
+				for _, bd := range all {
+					if bd.AccountID == aid && (svc == "" || bd.ServiceID == svc) {
+						bound = append(bound, bd.AgentID)
+					}
+				}
+			}
+			for _, a := range bound {
+				addAgent(a)
+			}
+		}
+	}
+	if len(agents) == 0 && len(accountIDs) == 0 {
+		// Fallback 2 (legacy): grants matching the event resource.
+		grants, _ := b.core.db.ListGrants(ctx, "")
+		for _, g := range grants {
+			if !g.Active || (g.ExpiresAt != nil && g.ExpiresAt.Before(time.Now())) {
+				continue
+			}
+			if g.ResourceType != "*" && g.ResourceType != p.ResourceType {
+				continue
+			}
+			if !eventGrantMatches(g.ResourceID, p.ResourceID, g.Role) {
+				continue
+			}
+			addAgent(g.AgentID)
+		}
+	}
+	for _, agentID := range agents {
 		body, _ := json.Marshal(map[string]any{"event_type": p.EventType, "resource_type": p.ResourceType,
 			"resource_id": p.ResourceID, "payload": rawOrNil(p.Payload)})
-		_ = b.core.q.Publish(ctx, mq.Message{AgentID: t.agentID, Source: "resource", Kind: "event", Body: body})
+		_ = b.core.q.Publish(ctx, mq.Message{AgentID: agentID, Source: "resource", Kind: "event", Body: body})
 	}
+}
+
+func containsString(ss []string, v string) bool {
+	for _, s := range ss {
+		if s == v {
+			return true
+		}
+	}
+	return false
 }
 
 // sendInvokeARP publishes an Invoke envelope to NATS and WAITS synchronously
@@ -300,10 +352,15 @@ func (c *Core) invokeLanguage(agentID string) string {
 }
 
 func (c *Core) sendInvokeARP(svcID string, inv store.Invocation) (arp.ResultPayload, bool) {
+	// Account id: core binds each (agent, service) to exactly one account and
+	// injects it into every invoke payload (like lang). The provider judges
+	// resource-level permission from the account's resource list.
+	accountID, _ := c.db.AccountForAgent(context.Background(), inv.AgentID, svcID)
 	payload := arp.InvokePayload{
 		ResourceType: inv.ResourceType, ResourceID: inv.ResourceID, Method: inv.Method,
-		Lang: c.invokeLanguage(inv.AgentID),
-		Args: inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
+		AccountID: accountID,
+		Lang:      c.invokeLanguage(inv.AgentID),
+		Args:      inv.Args, IdempotencyKey: inv.CallID, DeadlineMS: 300000, Attempt: 1,
 	}
 	raw, _ := json.Marshal(payload)
 	env := arp.Envelope{Protocol: arp.Version, Type: arp.TypeInvoke, MsgID: newID16(), TS: time.Now().UTC().Format(time.RFC3339Nano),

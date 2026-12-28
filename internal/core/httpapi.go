@@ -23,6 +23,8 @@ func (c *Core) Handler() http.Handler {
 	mux.HandleFunc("/v1/agents", c.handleAgents)
 	mux.HandleFunc("/v1/agents/", c.handleAgent)
 	mux.HandleFunc("/v1/grants", c.handleGrants)
+	mux.HandleFunc("/v1/accounts", c.handleAccounts)
+	mux.HandleFunc("/v1/accounts/", c.handleAccounts)
 	mux.HandleFunc("/v1/services", c.handleServices)
 	mux.HandleFunc("/internal/register", c.handleRegister)
 	mux.HandleFunc("/v1/resource-requests", c.handleResourceRequests)
@@ -144,15 +146,29 @@ func (c *Core) handleAgents(w http.ResponseWriter, r *http.Request) {
 // handleAgent routes /v1/agents/{id}[/action].
 func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/agents/")
-	parts := strings.SplitN(rest, "/", 2)
+	parts := strings.SplitN(rest, "/", 3)
 	id := parts[0]
 	if id == "" {
 		writeJSON(w, 400, map[string]any{"error": "missing id"})
 		return
 	}
 	action := ""
-	if len(parts) == 2 {
+	if len(parts) >= 2 {
 		action = parts[1]
+		if action == "accounts" {
+			// /v1/agents/{id}/accounts[/{service}]
+			svc := ""
+			if len(parts) == 3 {
+				svc = parts[2]
+			}
+			c.handleAgentAccounts(w, r, id, svc)
+			return
+		}
+		if len(parts) == 3 {
+			// Keep full action for routes that take a sub-path (none currently
+			// besides accounts): fall back to combined action.
+			action = parts[1] + "/" + parts[2]
+		}
 	}
 	ctx := r.Context()
 	switch action {
@@ -457,6 +473,9 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleGrants is the legacy grant API kept as a compatibility shim over the
+// account model: POST adds the resource to the agent's account for the service
+// (creating/binding the account if needed), DELETE removes it.
 func (c *Core) handleGrants(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	switch r.Method {
@@ -474,27 +493,44 @@ func (c *Core) handleGrants(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "agent_id is required"})
 			return
 		}
-		if err := c.db.Grant(ctx, g); err != nil {
-			writeJSON(w, 500, map[string]any{"error": err.Error()})
+		if g.ResourceType == "" || g.ResourceType == "*" || g.ResourceID == "" || g.ResourceID == "*" {
+			writeJSON(w, 400, map[string]any{"error": "resource_type and resource_id are required (grants are per-resource under the account model)"})
 			return
 		}
-		// Tell the resource service which role this resource_id carries (provider
-		// remembers resource_id → role; no agent identity is sent).
-		if svcID := c.serviceIDForType(g.ResourceType); svcID != "" {
-			_ = c.publishProvisionRole(ctx, svcID, "provision", g.ResourceType, g.ResourceID, g.Role, g.Scope, 0)
+		svcID := c.serviceIDForType(g.ResourceType)
+		if svcID == "" {
+			writeJSON(w, 400, map[string]any{"error": "no resource service for type " + g.ResourceType})
+			return
 		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-	case http.MethodDelete:
-		agent := r.URL.Query().Get("agent")
-		rt := r.URL.Query().Get("resource_type")
-		rid := r.URL.Query().Get("resource_id")
-		n, err := c.db.RevokeGrants(ctx, agent, rt, rid)
+		ttl := 0
+		if g.ExpiresAt != nil {
+			ttl = int(time.Until(*g.ExpiresAt).Seconds())
+			if ttl < 1 {
+				ttl = 1
+			}
+		}
+		aid, err := c.addAccountResource(ctx, g.AgentID, svcID, g.ResourceType, g.ResourceID, g.Role, g.Scope, ttl, "admin")
 		if err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}
-		if svcID := c.serviceIDForType(rt); svcID != "" {
-			_ = c.publishProvisionRole(ctx, svcID, "deprovision", rt, rid, "", "", 0)
+		writeJSON(w, 200, map[string]any{"ok": true, "account_id": aid})
+	case http.MethodDelete:
+		agent := r.URL.Query().Get("agent")
+		rt := r.URL.Query().Get("resource_type")
+		rid := r.URL.Query().Get("resource_id")
+		if agent != "" && rt != "" && rid != "" {
+			if svcID := c.serviceIDForType(rt); svcID != "" {
+				if _, err := c.removeAccountResource(ctx, agent, svcID, rt, rid); err != nil {
+					writeJSON(w, 500, map[string]any{"error": err.Error()})
+					return
+				}
+			}
+		}
+		n, err := c.db.RevokeGrants(ctx, agent, rt, rid)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
 		}
 		writeJSON(w, 200, map[string]any{"revoked": n})
 	default:

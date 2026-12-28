@@ -27,8 +27,9 @@ type Envelope struct {
 	DedupKey  string          `json:"dedup_key,omitempty"`
 }
 
-// Caller carries no agent identity. The provider only ever sees the
-// resource_id (whose role it remembers) and an opaque run id.
+// Caller carries no agent identity. The provider only ever sees the account id
+// (in the invoke payload), the resource id whose role the account holds, and an
+// opaque run id.
 type Caller struct {
 	RunID string `json:"run_id,omitempty"`
 }
@@ -127,6 +128,12 @@ type InvokePayload struct {
 	ResourceType string `json:"resource_type"`
 	ResourceID   string `json:"resource_id"`
 	Method       string `json:"method"`
+	// AccountID is the provider-side account holding ResourceID. Core binds each
+	// (agent_id, service_id) to exactly one account and injects its id into
+	// EVERY invoke payload automatically (like Lang); the provider looks up the
+	// account's resource list to judge resource-level permission. It is never an
+	// agent argument and never an agent identity.
+	AccountID string `json:"account_id,omitempty"`
 	// Lang is the agent's working language (zh/en). Core injects it into EVERY
 	// invoke payload automatically when publishing to NATS (it is never an agent
 	// tool argument and never stored on a session/resource context); resource
@@ -167,11 +174,15 @@ type CancelPayload struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// EventPayload is the payload of an event envelope.
+// EventPayload is the payload of an event envelope. Events carry the account
+// id(s) holding the resource; core maps account_id → agent_id and delivers to
+// the bound agents' inboxes. TargetAgents is deprecated and ignored by core.
 type EventPayload struct {
 	ResourceType string          `json:"resource_type"`
 	ResourceID   string          `json:"resource_id"`
 	EventType    string          `json:"event_type"`
+	AccountID    string          `json:"account_id,omitempty"`
+	AccountIDs   []string        `json:"account_ids,omitempty"`
 	TargetAgents []string        `json:"target_agents,omitempty"`
 	Payload      json.RawMessage `json:"payload,omitempty"`
 	DedupKey     string          `json:"dedup_key,omitempty"`

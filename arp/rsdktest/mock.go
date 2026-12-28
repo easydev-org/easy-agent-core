@@ -52,6 +52,13 @@ func (h *Harness) Call(_ string, callID, resourceType, resourceID, method string
 	return h.Server.Dispatch(arp.Caller{}, callID, resourceType, resourceID, method, raw, "", 0)
 }
 
+// CallAccount invokes a method as the given account (account model: role is
+// resolved from the account's resource list in the service's AccountStore).
+func (h *Harness) CallAccount(accountID, callID, resourceType, resourceID, method string, args any) arp.ResultPayload {
+	raw, _ := json.Marshal(args)
+	return h.Server.DispatchAccount(arp.Caller{}, callID, accountID, resourceType, resourceID, method, raw, "", 0)
+}
+
 // CallRaw is Call with already-encoded JSON args.
 func (h *Harness) CallRaw(_ string, callID, rt, rid, method string, raw json.RawMessage) arp.ResultPayload {
 	return h.Server.Dispatch(arp.Caller{}, callID, rt, rid, method, raw, "", 0)

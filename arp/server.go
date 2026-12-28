@@ -45,6 +45,9 @@ type Ctx struct {
 	Resource  string
 	Method    string
 	Role      string
+	// AccountID is the provider-side account that holds Resource (injected by
+	// core into the invoke payload). Empty in legacy/no-account paths.
+	AccountID string
 	// Language is this call's lang (zh/en), read from the invoke payload's
 	// per-call `lang` field (core adds it to every invoke automatically). It is
 	// not persisted anywhere; handlers use ctx.T(key, args...) through the SDK
@@ -218,8 +221,11 @@ func (s *Service) Manifest() Manifest {
 	return Manifest{ServiceID: s.ServiceID, InterfaceVersion: s.InterfaceVersion, Description: s.Description, Descriptions: s.Descriptions, ResourceTypes: rts}
 }
 
-// RoleStore remembers the role carried by each resource_id (set at provision
-// time; the provider never sees agent identities).
+// RoleStore is the legacy resource_id → role map (deprecated: superseded by
+// AccountStore, which keys roles by (account_id, resource_type, resource_id)).
+// It is kept so existing services/tests compile during migration; role
+// resolution prefers the account store and falls back to the RoleStore only
+// when no account id is present on the invoke.
 type RoleStore interface {
 	Get(resourceType, resourceID string) string
 	Set(resourceType, resourceID, role string)
@@ -260,15 +266,16 @@ func (m *MemoryRoleStore) Delete(rt, rid string) {
 
 // Options configure a running service.
 type Options struct {
-	NATSURL     string
-	FilesURL    string    // public file service base URL (for FileClient)
-	RoleStore   RoleStore // roles remembered per resource_id (provision writes them)
-	Idempotency IdempotencyStore
-	MaxPayload  int
-	Concurrency int
-	Log         *slog.Logger
-	AutoAck     bool       // send ack(accepted) before running every handler
-	NATSConn    *nats.Conn // reuse an existing (embedded) connection
+	NATSURL      string
+	FilesURL     string       // public file service base URL (for FileClient)
+	AccountStore AccountStore // accounts + their resources/roles (source of truth)
+	RoleStore    RoleStore    // deprecated: resource_id → role fallback when no account id
+	Idempotency  IdempotencyStore
+	MaxPayload   int
+	Concurrency  int
+	Log          *slog.Logger
+	AutoAck      bool       // send ack(accepted) before running every handler
+	NATSConn     *nats.Conn // reuse an existing (embedded) connection
 }
 
 // IdempotencyStore remembers finished results per idempotency_key.
@@ -338,6 +345,9 @@ func NewServer(svc *Service, opt Options) *Server {
 	}
 	if opt.Idempotency == nil {
 		opt.Idempotency = NewMemoryIdempotency(0)
+	}
+	if opt.AccountStore == nil {
+		opt.AccountStore = NewMemoryAccountStore()
 	}
 	if opt.RoleStore == nil {
 		opt.RoleStore = NewMemoryRoleStore()
@@ -541,11 +551,12 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 	if idemKey == "" {
 		idemKey = env.CallID
 	}
+	accountID := p.AccountID
 	if idemKey != "" {
 		if raw, ok := s.opt.Idempotency.Get(idemKey); ok {
 			var rp ResultPayload
 			if json.Unmarshal(raw, &rp) == nil {
-				rp.Role = s.roleFor(env, p)
+				rp.Role = s.roleFor(accountID, p)
 				_ = s.sendAck(env, AckPayload{Accepted: true, Duplicate: true})
 				send(rp)
 				return
@@ -555,13 +566,13 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 
 	// 2. strict argument validation (before role check? args are cheaper and
 	//    reveal no privilege info; but role check first prevents probing).
-	role := s.roleFor(env, p)
+	role := s.roleFor(accountID, p)
 	if def.decl.RequiredRole != "" {
 		roles := s.svc.roles[p.ResourceType]
 		req, okReq := roles[def.decl.RequiredRole]
 		got, okGot := roles[role]
 		if role == "" || !okGot || (okReq && got.Level < req.Level) {
-			send(ResultPayload{OK: false, Role: role, Error: forbiddenByResource(p, def.decl.RequiredRole, role)})
+			send(ResultPayload{OK: false, Role: role, Error: forbiddenByResource(p, accountID, def.decl.RequiredRole, role)})
 			return
 		}
 	}
@@ -596,7 +607,7 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 	}()
 
 	hctx := &Ctx{Caller: *env.Caller, ServiceID: s.svc.ServiceID, CallID: env.CallID,
-		Resource: p.ResourceID, Method: p.Method, Role: role, Language: normalizeLang(p.Lang), Cancel: cctx, catalog: s.svc.messages}
+		Resource: p.ResourceID, Method: p.Method, Role: role, AccountID: accountID, Language: normalizeLang(p.Lang), Cancel: cctx, catalog: s.svc.messages}
 
 	// Run handler with panic recovery.
 	var result any
@@ -640,46 +651,72 @@ func (s *Server) execute(env Envelope, p InvokePayload) {
 	send(rp)
 }
 
-func (s *Server) roleFor(env Envelope, p InvokePayload) string {
+// roleFor resolves the caller's role for the target resource. With an account
+// id (the normal path) the account's resource list is the source of truth; an
+// account that does not hold this resource has no role. Without an account id
+// (legacy path) it falls back to the deprecated resource_id → role store.
+func (s *Server) roleFor(accountID string, p InvokePayload) string {
+	if accountID != "" {
+		if s.opt.AccountStore == nil {
+			return ""
+		}
+		b, ok := s.opt.AccountStore.FindResource(accountID, p.ResourceType, p.ResourceID)
+		if !ok || b.Expired() {
+			return ""
+		}
+		return b.Role
+	}
 	if s.opt.RoleStore == nil {
 		return ""
 	}
 	return s.opt.RoleStore.Get(p.ResourceType, p.ResourceID)
 }
 
-func forbiddenByResource(p InvokePayload, requiredRole, actualRole string) *Error {
-	return &Error{Code: ErrForbidden, Message: fmt.Sprintf("role %q cannot call %s.%s: requires role %q", actualRole, p.ResourceType, p.Method, requiredRole),
+func forbiddenByResource(p InvokePayload, accountID, requiredRole, actualRole string) *Error {
+	msg := fmt.Sprintf("role %q cannot call %s.%s: requires role %q", actualRole, p.ResourceType, p.Method, requiredRole)
+	if accountID != "" && actualRole == "" {
+		msg = fmt.Sprintf("account %q has no access to %s/%s (requires role %q)", accountID, p.ResourceType, p.ResourceID, requiredRole)
+	}
+	return &Error{Code: ErrForbidden, Message: msg,
 		Details: map[string]any{"denied_by": "resource", "required_role": requiredRole, "actual_role": actualRole,
 			"resource_type": p.ResourceType, "resource_id": p.ResourceID, "method": p.Method}}
 }
 
-// ProvisionArgs is passed to a provision handler.
+// ProvisionArgs is passed to a provision/deprovision handler.
+//
+// Semantics under the account model:
+//   - Provision: add resource (resource_type, resource_id) with role/scope/ttl
+//     to account_id. When account_id is empty the provider creates a new
+//     account and returns its generated id in ProvisionResult.AccountID; when
+//     non-empty it ensures that account exists and adds the resource to it.
+//   - Deprovision: remove resource (resource_type, resource_id) from
+//     account_id (the account itself is kept).
+//
+// The provider never sees agent_id: core resolves (agent, service) → account
+// itself and registers/updates accounts via this protocol.
 type ProvisionArgs struct {
-	RequestID    string `json:"request_id"`
+	RequestID    string `json:"request_id,omitempty"`
+	AccountID    string `json:"account_id,omitempty"`
 	ResourceType string `json:"resource_type"`
 	ResourceID   string `json:"resource_id"`
 	Role         string `json:"role,omitempty"`
 	Scope        string `json:"scope,omitempty"`
 	TTLSeconds   int    `json:"ttl_seconds,omitempty"`
-	RequestedBy  string `json:"requested_by,omitempty"`
 	DecidedBy    string `json:"decided_by,omitempty"`
 }
 
-// ProvisionResult is returned by a provision handler.
+// ProvisionResult is returned by a provision handler. OK=false with Error set
+// means the resource could not be added; AccountID is the account the
+// resource now belongs to (generated by the provider when the request left it
+// empty).
 type ProvisionResult struct {
 	OK           bool           `json:"ok"`
-	RequestID    string         `json:"request_id"`
+	RequestID    string         `json:"request_id,omitempty"`
+	AccountID    string         `json:"account_id,omitempty"`
 	ResourceType string         `json:"resource_type"`
 	ResourceID   string         `json:"resource_id"`
 	Details      map[string]any `json:"details,omitempty"`
 	Error        *Error         `json:"error,omitempty"`
-}
-
-type deprovisionArgs struct {
-	RequestID    string `json:"request_id"`
-	ResourceType string `json:"resource_type"`
-	ResourceID   string `json:"resource_id"`
-	Reason       string `json:"reason,omitempty"`
 }
 
 // Provision registers a provisioning handler for a resource type. The SDK
@@ -701,6 +738,31 @@ func Deprovision(svc *Service, rtType string, h func(ctx *Ctx, a ProvisionArgs) 
 	return svc
 }
 
+// accountResolver is implemented by provision handlers that want to decide
+// which account receives the resource (e.g. lookup an existing account by
+// resource id); the generic flow is: use a.AccountID (creating it if absent),
+// or create a fresh account id when a.AccountID is empty.
+func (s *Server) ensureAccount(accountID, resourceType, resourceID string, role, scope string, ttl int) (string, error) {
+	if s.opt.AccountStore == nil {
+		return "", NewError(ErrUnsupported, "service has no account store", nil)
+	}
+	if accountID == "" {
+		accountID = newID()
+	}
+	s.opt.AccountStore.PutAccount(accountID)
+	if resourceID != "" {
+		b := ResourceBinding{ResourceType: resourceType, ResourceID: resourceID, Role: role, Scope: scope}
+		if ttl > 0 {
+			exp := time.Now().Add(time.Duration(ttl) * time.Second)
+			b.ExpiresAt = &exp
+		}
+		if err := s.opt.AccountStore.PutResource(accountID, b); err != nil {
+			return accountID, err
+		}
+	}
+	return accountID, nil
+}
+
 func (s *Server) handleProvisionMsg(m jetstream.Msg) {
 	var env Envelope
 	if json.Unmarshal(m.Data(), &env) != nil || env.Type != "provision" {
@@ -712,54 +774,80 @@ func (s *Server) handleProvisionMsg(m jetstream.Msg) {
 	if json.Unmarshal(env.Payload, &a) != nil {
 		return
 	}
-	// Remember the role carried by this resource_id (never an agent identity).
-	if a.Role != "" && s.opt.RoleStore != nil {
-		s.opt.RoleStore.Set(a.ResourceType, a.ResourceID, a.Role)
+	// Determine the account before running the handler: empty account_id means
+	// "register a new account" (the id is generated here; the handler may
+	// return a different existing account id to reuse it).
+	aid := a.AccountID
+	if aid == "" {
+		aid = newID()
 	}
+	a.AccountID = aid
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		h := s.svc.provisions[a.ResourceType]
-		res := ProvisionResult{OK: true, RequestID: a.RequestID, ResourceType: a.ResourceType, ResourceID: a.ResourceID}
-		if h == nil {
-			res.OK = true // provider does not need to do anything for this type
-		} else {
-			out, aerr := h(&Ctx{Caller: Caller{}, ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "provision"}, a)
+		res := ProvisionResult{OK: true, RequestID: a.RequestID, AccountID: aid, ResourceType: a.ResourceType, ResourceID: a.ResourceID}
+		if h := s.svc.provisions[a.ResourceType]; h != nil {
+			out, aerr := h(&Ctx{Caller: Caller{}, ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "provision", AccountID: aid}, a)
 			if aerr != nil {
 				res.OK = false
 				res.Error = aerr
-			} else {
-				res = out
-				res.RequestID, res.ResourceType, res.ResourceID = a.RequestID, a.ResourceType, a.ResourceID
-				if res.Details == nil && out.Details != nil {
-					res.Details = out.Details
+				_ = s.publishProvisionResult(env, res)
+				return
+			}
+			res = out
+			res.RequestID, res.ResourceType, res.ResourceID = a.RequestID, a.ResourceType, a.ResourceID
+			if res.AccountID == "" {
+				res.AccountID = aid
+			}
+			if res.Error != nil || !res.OK {
+				res.OK = false
+				if res.Error == nil {
+					res.Error = NewError(ErrInternal, "provision handler rejected the request", nil)
 				}
-				res.OK = true
+				_ = s.publishProvisionResult(env, res)
+				return
 			}
 		}
+		// Record the resource on the account (creating the account if needed).
+		if _, err := s.ensureAccount(res.AccountID, a.ResourceType, a.ResourceID, a.Role, a.Scope, a.TTLSeconds); err != nil {
+			res.OK = false
+			res.Error = NewError(ErrInternal, err.Error(), nil)
+		}
+		// Legacy role map: keep it in sync for callers that invoke without an
+		// account id (migration fallback).
+		if res.OK && a.Role != "" && s.opt.RoleStore != nil && a.ResourceID != "" {
+			s.opt.RoleStore.Set(a.ResourceType, a.ResourceID, a.Role)
+		}
+		res.OK = res.OK && res.Error == nil
 		_ = s.publishProvisionResult(env, res)
 	}()
 }
 
 func (s *Server) handleDeprovisionMsg(m jetstream.Msg) {
-	defer func() {}()
 	var env Envelope
 	if json.Unmarshal(m.Data(), &env) != nil {
 		_ = m.Ack()
 		return
 	}
 	_ = m.Ack()
-	var a deprovisionArgs
+	var a ProvisionArgs
 	if json.Unmarshal(env.Payload, &a) != nil {
 		return
 	}
-	if s.opt.RoleStore != nil {
+	var removed bool
+	if s.opt.AccountStore != nil && a.AccountID != "" && a.ResourceID != "" {
+		removed = s.opt.AccountStore.RemoveResource(a.AccountID, a.ResourceType, a.ResourceID)
+	}
+	if a.AccountID == "" && s.opt.RoleStore != nil {
+		// legacy deprovision without account: clear the resource_id → role entry
 		s.opt.RoleStore.Delete(a.ResourceType, a.ResourceID)
 	}
 	if h, ok := s.svc.deprovisions[a.ResourceType]; ok && h != nil {
-		_ = h(&Ctx{ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "deprovision"}, ProvisionArgs{
-			RequestID: a.RequestID, ResourceType: a.ResourceType, ResourceID: a.ResourceID})
+		_ = h(&Ctx{ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "deprovision", AccountID: a.AccountID}, a)
 	}
+	res := ProvisionResult{OK: true, RequestID: a.RequestID, AccountID: a.AccountID, ResourceType: a.ResourceType, ResourceID: a.ResourceID,
+		Details: map[string]any{"removed": removed, "op": "deprovision"}}
+	_ = s.publishProvisionResult(env, res)
 }
 
 func (s *Server) publishProvisionResult(env Envelope, res ProvisionResult) error {
@@ -834,12 +922,23 @@ func (s *Server) Progress(callID, traceID string, p ProgressPayload) error {
 	return s.publish("progress", env, p)
 }
 
-// NotifyEvent publishes an Event to agent.res.<sid>.event. targetAgents empty
-// means broadcast to agents with a grant for the resource (core decides).
-func (s *Server) NotifyEvent(ctx context.Context, resourceType, resourceID, eventType string, payload any, targetAgents ...string) error {
+// NotifyEvent publishes an Event to agent.res.<sid>.event. targetAccounts are
+// the account ids that should receive the event (empty = every account holding
+// the resource, per the account store); core maps account_id → agent_id and
+// delivers to the bound agents' inboxes.
+func (s *Server) NotifyEvent(ctx context.Context, resourceType, resourceID, eventType string, payload any, targetAccounts ...string) error {
 	raw, _ := json.Marshal(payload)
+	var accounts []string
+	if len(targetAccounts) > 0 {
+		accounts = append(accounts, targetAccounts...)
+	} else if s.opt.AccountStore != nil {
+		accounts = s.opt.AccountStore.AccountsForResource(resourceType, resourceID)
+	}
 	p := EventPayload{ResourceType: resourceType, ResourceID: resourceID, EventType: eventType,
-		TargetAgents: targetAgents, Payload: raw}
+		AccountIDs: accounts, Payload: raw}
+	if len(accounts) == 1 {
+		p.AccountID = accounts[0]
+	}
 	return s.publishEvent(ctx, p)
 }
 
@@ -898,14 +997,17 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// DispatchProvision runs a provision handler locally (tests).
+// DispatchProvision runs a provision handler locally (tests): same semantics
+// as the NATS path — ensure account, add the resource to it, sync legacy roles.
 func (s *Server) DispatchProvision(a ProvisionArgs) ProvisionResult {
-	if a.Role != "" && s.opt.RoleStore != nil {
-		s.opt.RoleStore.Set(a.ResourceType, a.ResourceID, a.Role)
+	aid := a.AccountID
+	if aid == "" {
+		aid = newID()
 	}
-	res := ProvisionResult{OK: true, RequestID: a.RequestID, ResourceType: a.ResourceType, ResourceID: a.ResourceID}
+	a.AccountID = aid
+	res := ProvisionResult{OK: true, RequestID: a.RequestID, AccountID: aid, ResourceType: a.ResourceType, ResourceID: a.ResourceID}
 	if h := s.svc.provisions[a.ResourceType]; h != nil {
-		out, aerr := h(&Ctx{Caller: Caller{}, ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "provision"}, a)
+		out, aerr := h(&Ctx{Caller: Caller{}, ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "provision", AccountID: aid}, a)
 		if aerr != nil {
 			res.OK = false
 			res.Error = aerr
@@ -913,17 +1015,36 @@ func (s *Server) DispatchProvision(a ProvisionArgs) ProvisionResult {
 		}
 		res = out
 		res.RequestID, res.ResourceType, res.ResourceID = a.RequestID, a.ResourceType, a.ResourceID
-		res.OK = true
+		if res.AccountID == "" {
+			res.AccountID = aid
+		}
+		if res.Error != nil {
+			res.OK = false
+			return res
+		}
 	}
+	if _, err := s.ensureAccount(res.AccountID, a.ResourceType, a.ResourceID, a.Role, a.Scope, a.TTLSeconds); err != nil {
+		res.OK = false
+		res.Error = NewError(ErrInternal, err.Error(), nil)
+		return res
+	}
+	if res.OK && a.Role != "" && s.opt.RoleStore != nil && a.ResourceID != "" {
+		s.opt.RoleStore.Set(a.ResourceType, a.ResourceID, a.Role)
+	}
+	res.OK = res.OK && res.Error == nil
 	return res
 }
 
-// DispatchDeprovision runs a deprovision handler locally (tests).
+// DispatchDeprovision runs a deprovision handler locally (tests): removes the
+// resource from the account (if any) and runs the handler.
 func (s *Server) DispatchDeprovision(a ProvisionArgs) {
-	if s.opt.RoleStore != nil {
+	if s.opt.AccountStore != nil && a.AccountID != "" && a.ResourceID != "" {
+		s.opt.AccountStore.RemoveResource(a.AccountID, a.ResourceType, a.ResourceID)
+	}
+	if a.AccountID == "" && s.opt.RoleStore != nil {
 		s.opt.RoleStore.Delete(a.ResourceType, a.ResourceID)
 	}
 	if h := s.svc.deprovisions[a.ResourceType]; h != nil {
-		_ = h(&Ctx{ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "deprovision"}, a)
+		_ = h(&Ctx{ServiceID: s.svc.ServiceID, Resource: a.ResourceID, Method: "deprovision", AccountID: a.AccountID}, a)
 	}
 }

@@ -92,6 +92,33 @@ CREATE TABLE IF NOT EXISTS resource_services (
   manifest TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS agent_accounts (
+  agent_id TEXT NOT NULL,
+  service_id TEXT NOT NULL,
+  account_id TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (agent_id, service_id)
+);
+CREATE TABLE IF NOT EXISTS accounts (
+  account_id TEXT PRIMARY KEY,
+  service_id TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS accounts_service ON accounts(service_id);
+CREATE TABLE IF NOT EXISTS account_resources (
+  account_id TEXT NOT NULL,
+  resource_type TEXT NOT NULL,
+  resource_id TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL DEFAULT '',
+  expires_at TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (account_id, resource_type, resource_id)
+);
+CREATE INDEX IF NOT EXISTS account_resources_res ON account_resources(resource_type, resource_id);
 CREATE TABLE IF NOT EXISTS resource_grants (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   agent_id TEXT NOT NULL,

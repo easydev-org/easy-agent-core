@@ -99,6 +99,49 @@ Served by the core: `POST /v1/files` (multipart or raw body, returns `{code,file
   ends the turn and sets activity `idle`; the user's answer arrives as a new inbox message and the agent continues to `report`.
 - Turn end reasons are logged (`reason=report|resource|ask|max-steps|error`).
 
+## Accounts, roles & resource permission (account model)
+
+Two layers: **platform binding** (core) and **resource permission** (provider).
+
+- Each **resource service** (provider) keeps **accounts**: an account holds a list of
+  `(resource_type, resource_id, role, scope?, expires_at?)` resources. The provider is the
+  source of truth for accounts and their resource lists, and judges resource-level permission
+  from the account's list (method `required_role` vs the role on that resource). The provider
+  never sees agent ids.
+- **Core** binds each `(agent_id, service_id)` to **exactly one** account id (nullable):
+  `agent_accounts(agent_id, service_id, account_id)`. No account → invoke is rejected locally
+  with `forbidden`. Core generates account ids and "registers" accounts by calling the
+  provider's provision API.
+- Sharing a resource between two agents = two accounts that both hold the same resource
+  (each with its own role); removing a resource from one account does not affect the other.
+- On every `invoke`, core injects `account_id` into the ARP `InvokePayload` (like `lang`);
+  the provider looks up the account's resource list for that `(resource_type, resource_id)`.
+- Events carry `account_id`/`account_ids`; core maps `account_id → agent_id` via the binding
+  table and delivers to `agent.inbox.<agent_id>`.
+
+Admin API:
+
+```sh
+# bind agent a1 to a newly generated + registered account on workspace-res
+curl -X PUT :8080/v1/agents/a1/accounts/workspace-res -d '{}'
+# add a workspace resource (role user) to that account
+curl -X POST :8080/v1/accounts/workspace-res/<account_id>/resources \
+  -d '{"resource_type":"workspace","resource_id":"ws-e2e","role":"user"}'
+# inspect bindings / accounts
+curl :8080/v1/agents/a1/accounts
+curl ':8080/v1/accounts?service=workspace-res'
+# remove a resource from the account (provider deprovision + cache update)
+curl -X DELETE ':8080/v1/accounts/workspace-res/<account_id>/resources?resource_type=workspace&resource_id=ws-e2e'
+# unbind (agent has no account on that service → invokes rejected)
+curl -X DELETE :8080/v1/agents/a1/accounts/workspace-res
+```
+
+The legacy `POST /v1/grants` / `DELETE /v1/grants` API still works as a compatibility shim:
+it adds/removes the resource on the agent's account (creating the account if needed), and
+`resource(action=list)` shows account resources plus any not-yet-migrated legacy grants.
+Existing `resource_grants` rows are migrated at startup into per-`(agent, service)`
+accounts holding the granted resources (idempotent).
+
 ## Resource request → approval → provisioning
 
 1. Agent calls `resource(action="request", resource_type, resource_id?, reason, scope, ttl_seconds?)`
@@ -106,16 +149,24 @@ Served by the core: `POST /v1/files` (multipart or raw body, returns `{code,file
 2. Admin/UI: `GET /v1/resource-requests?status=pending`, then
    `POST /v1/resource-requests/{id}/approve` (`{resource_id?, role?, scope?, ttl_seconds?, decided_by?}`)
    or `POST /v1/resource-requests/{id}/deny` (`{reason?, decided_by?}`).
-3. On approve: core writes a grant, publishes `agent.res.<sid>.provision` (JetStream `RES_PROVISION`);
-   the resource service's `arp.Provision` handler registers/provisions the instance (workspace records
-   owner_agent + resource_id) and replies `provision_result`.
-4. Core marks the request `active` (or `failed` + revokes grant) and puts a
-   `source=system, kind=request_result` message into the requesting agent's inbox, waking it.
+3. On approve: core ensures the agent has an account on the service (creates + binds +
+   registers it if needed), publishes `agent.res.<sid>.provision` with
+   `{request_id, account_id, resource_type, resource_id, role, scope, ttl_seconds}` (JetStream
+   `RES_PROVISION`; no agent id is ever sent). The resource service records the resource on
+   the account's resource list (creating the account if the account id is new) and replies
+   `provision_result {account_id, ...}`.
+4. Core caches the resource on the account, marks the request `active` (or `failed`), and puts
+   a `source=system, kind=request_result` message into the requesting agent's inbox, waking it.
    Denial puts `{ok:false, error:{code:"forbidden", details:{reason}}}` into the inbox.
 
+Provision protocol: `provision {request_id?, account_id?, resource_type, resource_id, role,
+scope, ttl_seconds}` — empty `account_id` means "create a new account and return its id";
+deprovision `{account_id, resource_type, resource_id}` removes the resource from the account.
 SDK: `arp.Provision(svc, rt, func(ctx, ProvisionArgs) (ProvisionResult, *Error))` and
-`arp.Deprovision(svc, rt, func(ctx, ProvisionArgs) *Error)`; deprovision is published on
-`agent.res.<sid>.deprovision`. Clients can poll `/v1/resource-requests` or consume SSE events.
+`arp.Deprovision(svc, rt, func(ctx, ProvisionArgs) *Error)`; the SDK's `AccountStore` records
+resource → role/scope per account (pass `arp.Options{AccountStore: ...}`; defaults to an
+in-memory store). Handlers read `ctx.AccountID` (opaque) and `ctx.Role` (resolved from the
+account's list for `ctx.Resource`). Clients can poll `/v1/resource-requests` or consume SSE events.
 
 ## Web UI (`easy-agent-webui`)
 
@@ -145,8 +196,9 @@ Svelte 5 + Tailwind v4 SPA (same stack as the old webui, new data layer for the 
 # create an agent (offline initially)
 curl -X POST :8080/v1/agents -d '{"id":"a1","name":"agent-1","online":false}'
 
-# admin grant: allow a1 to use workspace ws-e2e
-curl -X POST :8080/v1/grants -d '{"agent_id":"a1","resource_type":"workspace","resource_id":"ws-e2e","method":"*","scope":"workspace:write"}'
+# admin: create+a bind an account for a1 on workspace-res, then add workspace ws-e2e to it
+curl -X PUT :8080/v1/agents/a1/accounts/workspace-res -d '{}'
+curl -X POST :8080/v1/accounts/workspace-res/<account_id>/resources -d '{"resource_type":"workspace","resource_id":"ws-e2e","role":"user"}'
 
 # send a message while offline -> it only accumulates in the inbox
 curl -X POST :8080/v1/agents/a1/send -d '{"text":"run something in the workspace"}'
@@ -158,8 +210,9 @@ curl :8080/v1/agents/a1/messages
 curl :8080/v1/agents/a1/reports
 curl :8080/v1/agents/a1/invocations
 
-# revoke instantly
-curl -X DELETE ':8080/v1/grants?agent=a1&resource_type=workspace&resource_id=ws-e2e'
+# remove the resource from a1's account (or unbind the account entirely)
+curl -X DELETE ':8080/v1/accounts/workspace-res/<account_id>/resources?resource_type=workspace&resource_id=ws-e2e'
+curl -X DELETE :8080/v1/agents/a1/accounts/workspace-res
 ```
 
 Agent state: `online` (persisted) + `activity` (`idle` / `working`). While offline,
