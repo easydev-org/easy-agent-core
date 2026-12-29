@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/easydev-org/easy-agent-core/arp"
@@ -89,10 +91,30 @@ func main() {
 	c := core.New(core.Config{LLMBaseURL: *llmBase, LLMAPIKey: *llmKey, Model: *model, WorkspaceURL: *wsURL, ScanEvery: *scan, FilesDir: filepath.Join(*dataDir, "files"), FilesURL: addrToURL(*addr)}, db, q)
 	c.Start()
 	slog.Info("easy-agent listening", "addr", *addr)
-	if err := http.ListenAndServe(*addr, c.Handler()); err != nil {
-		slog.Error("listen", "err", err)
-		os.Exit(1)
+	httpSrv := &http.Server{Addr: *addr, Handler: c.Handler()}
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("listen", "err", err)
+			os.Exit(1)
+		}
+	}()
+	// Graceful shutdown: stop accepting requests, stop the runtime (in-flight
+	// turns keep their DB claim and are resumed on the next boot), then close
+	// NATS/SQLite. Run the deferred closes explicitly so NATS is shut down
+	// cleanly before the process exits.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	<-sigCh
+	slog.Info("shutting down")
+	sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer scancel()
+	_ = httpSrv.Shutdown(sctx)
+	c.Stop()
+	q.Close()
+	if stopNATS != nil {
+		stopNATS()
 	}
+	db.Close()
 }
 
 func addrToURL(addr string) string {

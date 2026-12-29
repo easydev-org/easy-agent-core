@@ -23,17 +23,20 @@ import (
 
 // Config configures the core.
 type Config struct {
-	ReplicaID    string
-	LLMBaseURL   string
-	LLMAPIKey    string
-	Model        string
-	LeaseTTL     time.Duration
-	ScanEvery    time.Duration
-	MaxSteps     int
-	ServiceToken string
-	WorkspaceURL string // resource service URL override by service id is via RESOURCE_URL_<SERVICE>
-	FilesDir     string // local disk dir for the public file service
-	FilesURL     string // public file service base URL (default http://127.0.0.1:8080)
+	ReplicaID  string
+	LLMBaseURL string
+	LLMAPIKey  string
+	Model      string
+	LeaseTTL   time.Duration
+	ScanEvery  time.Duration
+	MaxSteps   int
+	// ResumeMaxAttempts is the per-turn retry budget: how many times a turn
+	// orphaned by a crash/restart is resumed before it is terminalized.
+	ResumeMaxAttempts int
+	ServiceToken      string
+	WorkspaceURL      string // resource service URL override by service id is via RESOURCE_URL_<SERVICE>
+	FilesDir          string // local disk dir for the public file service
+	FilesURL          string // public file service base URL (default http://127.0.0.1:8080)
 }
 
 // Core is the agent runtime.
@@ -66,6 +69,9 @@ func New(cfg Config, db *store.Store, q mq.Queue) *Core {
 	if cfg.MaxSteps <= 0 {
 		cfg.MaxSteps = 12
 	}
+	if cfg.ResumeMaxAttempts <= 0 {
+		cfg.ResumeMaxAttempts = 10
+	}
 	if cfg.ReplicaID == "" {
 		h, _ := os.Hostname()
 		cfg.ReplicaID = fmt.Sprintf("%s-%d", h, os.Getpid())
@@ -90,6 +96,8 @@ func (c *Core) Start() {
 	go c.wakeLoop()
 	go c.scanLoop()
 	go c.loadServices()
+	go c.outboxLoop()
+	go c.recoverOnBoot()
 }
 
 func (c *Core) Stop() { c.cancel() }
@@ -152,10 +160,111 @@ func (c *Core) scanOnce() {
 		if !a.Online {
 			continue
 		}
+		// Claim left by a dead process (expired) → resume even with no pending
+		// inbox message: the turn was interrupted mid-way.
+		if claimed, err := c.db.ListClaimedAgents(ctx); err == nil {
+			for _, ca := range claimed {
+				if ca.AgentID == a.ID {
+					c.tryStart(a.ID)
+					break
+				}
+			}
+		}
 		if n, err := c.q.Pending(ctx, a.ID); err != nil || n == 0 {
 			continue
 		}
 		c.tryStart(a.ID)
+	}
+}
+
+// outboxLoop publishes pending notifications from the transactional outbox and
+// marks them sent. A crash between the DB commit and the NATS publish leaves
+// the row unsent; the next sweep (or the next boot) publishes it.
+func (c *Core) outboxLoop() {
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-t.C:
+			c.dispatchOutbox()
+		}
+	}
+}
+
+func (c *Core) dispatchOutbox() {
+	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
+	defer cancel()
+	items, err := c.db.UnsentOutbox(ctx, 100)
+	if err != nil {
+		return
+	}
+	for _, it := range items {
+		msg := mq.Message{AgentID: it.AgentID, Source: it.Source, Kind: it.Kind, Body: json.RawMessage(it.Body), CallID: it.CallID, DedupKey: it.DedupKey}
+		if err := c.q.Publish(ctx, msg); err != nil {
+			slog.Warn("outbox publish failed", "id", it.ID, "err", err)
+			return // retry next tick; keep order
+		}
+		_ = c.db.MarkOutboxSent(ctx, it.ID)
+	}
+}
+
+// recoverOnBoot resumes turns orphaned by a crash or an unclean shutdown.
+// A claim left in the DB with no terminal event is the signature; the budget
+// (resume_attempts) prevents a crash-loop from retrying forever. A synthetic
+// message tells the model the server restarted and not to repeat completed work.
+func (c *Core) recoverOnBoot() {
+	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
+	defer cancel()
+	claimed, err := c.db.ListClaimedAgents(ctx)
+	if err != nil {
+		slog.Warn("recover: list claimed", "err", err)
+		return
+	}
+	for _, ca := range claimed {
+		// Only resume agents that are online (offline agents keep their claim
+		// until they come online again).
+		a, err := c.db.GetAgent(ctx, ca.AgentID)
+		if err != nil || !a.Online {
+			continue
+		}
+		attempts, ok, err := c.db.BumpResumeAttempts(ctx, ca.AgentID)
+		if err != nil || !ok {
+			continue
+		}
+		if attempts > c.cfg.ResumeMaxAttempts {
+			// Budget exhausted: terminalize so it cannot crash-loop.
+			body, _ := json.Marshal(map[string]any{"content": "[execution was interrupted repeatedly and will not be resumed automatically]", "status": "blocked", "kind": "system"})
+			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: ca.AgentID, Role: "system", Content: body})
+			_ = c.db.ClearClaimForced(ctx, ca.AgentID)
+			_ = c.db.SetActivity(ctx, ca.AgentID, "idle")
+			slog.Warn("recover: resume budget exhausted", "agent", ca.AgentID, "attempts", attempts)
+			continue
+		}
+		// Expire the orphaned claim so this process can take it over immediately
+		// (a boot-time recovery assumes the previous owner is dead).
+		_ = c.db.MarkClaimShutdown(ctx, ca.AgentID, ca.ClaimOwner)
+		// Tell the model it is continuing after a restart. This is delivered as
+		// an inbox message so the resumed turn actually starts (the original
+		// prompt's inbox message is still ack-pending in JetStream and would not
+		// be redelivered until AckWait); the message id is deterministic per
+		// claim, so a restart during recovery does not duplicate it.
+		body, _ := json.Marshal(map[string]any{
+			"text":    "The server restarted while you were working. Continue from where you left off without repeating completed work.",
+			"system":  true,
+			"restart": true,
+		})
+		_ = c.q.Publish(ctx, mq.Message{
+			AgentID: ca.AgentID, Source: "system", Kind: "system", Body: body,
+			DedupKey: fmt.Sprintf("restart:%s:%d", ca.AgentID, ca.ClaimAt),
+		})
+		// Expire the claim so this process can take it over immediately (the
+		// previous owner is dead at boot), but keep the attempts counter.
+		_ = c.db.MarkClaimShutdown(ctx, ca.AgentID, ca.ClaimOwner)
+		_ = c.db.SetActivity(ctx, ca.AgentID, "working")
+		slog.Info("recover: resuming orphaned turn", "agent", ca.AgentID, "attempts", attempts)
+		c.tryStart(ca.AgentID)
 	}
 }
 
@@ -177,13 +286,15 @@ func (c *Core) tryStart(agentID string) {
 	}()
 }
 
-// runAgent claims the JetStream KV turn lease and drains pending inbox
-// messages through the agent's durable NATS consumer.
+// runAgent acquires the single-writer turn lease from the DATABASE (durable
+// claim), drains pending inbox messages through the agent's JetStream durable
+// consumer, and runs turns. The claim is what makes crash recovery a database
+// property: an orphaned claim is resumed on the next boot.
 func (c *Core) runAgent(agentID string) {
 	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Minute)
 	defer cancel()
 	token := fmt.Sprintf("%s:%d", c.cfg.ReplicaID, time.Now().UnixNano())
-	ok, err := c.q.Claim(ctx, agentID, token, c.cfg.LeaseTTL)
+	ok, err := c.db.ClaimLease(ctx, agentID, token, c.cfg.LeaseTTL)
 	if err != nil || !ok {
 		return
 	}
@@ -195,7 +306,8 @@ func (c *Core) runAgent(agentID string) {
 		released = true
 		rctx, rc := context.WithTimeout(context.Background(), 5*time.Second)
 		defer rc()
-		_ = c.q.Release(rctx, agentID, token)
+		// Terminal release resets the per-turn resume budget.
+		_ = c.db.ReleaseLease(rctx, agentID, token, true)
 	}
 	defer release()
 
@@ -211,7 +323,7 @@ func (c *Core) runAgent(agentID string) {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				renewed, rerr := c.q.Renew(context.Background(), agentID, token, c.cfg.LeaseTTL)
+				renewed, rerr := c.db.RenewLease(context.Background(), agentID, token, c.cfg.LeaseTTL)
 				if rerr != nil || !renewed {
 					close(lost)
 					cancel()
@@ -221,6 +333,18 @@ func (c *Core) runAgent(agentID string) {
 		}
 	}()
 	defer close(hbDone)
+
+	// If this run is stopped by shutdown (c.ctx done) rather than by a terminal
+	// turn, keep the claim for the next boot: mark it expired so recovery takes
+	// over immediately. On a terminal turn the deferred release cleared it.
+	defer func() {
+		if c.ctx.Err() != nil && !released {
+			rctx, rc := context.WithTimeout(context.Background(), 2*time.Second)
+			defer rc()
+			_ = c.db.MarkClaimShutdown(rctx, agentID, token)
+			released = true // do not reset the resume budget
+		}
+	}()
 
 	agent, err := c.db.GetAgent(ctx, agentID)
 	if err != nil {

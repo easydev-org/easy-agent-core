@@ -147,6 +147,24 @@ CREATE TABLE IF NOT EXISTS resource_requests (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS agent_inbox_seen (
+  agent_id TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (agent_id, msg_id)
+);
+CREATE TABLE IF NOT EXISTS outbox (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL DEFAULT '{}',
+  call_id TEXT NOT NULL DEFAULT '',
+  dedup_key TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL DEFAULT 0,
+  sent_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS outbox_unsent ON outbox(sent_at, created_at);
 CREATE TABLE IF NOT EXISTS files (
   id TEXT PRIMARY KEY,
   tenant TEXT NOT NULL DEFAULT 'default',
@@ -237,6 +255,33 @@ func (s *Store) AllAgents(ctx context.Context) ([]Agent, error) {
 func (s *Store) DeleteAgent(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM agents WHERE id=?`, id)
 	return err
+}
+
+// AppendMessageOnce is AppendMessage that also reports whether a new row was
+// created. With a caller-supplied deterministic ID (e.g. derived from an inbox
+// message id) it makes folding an inbox message into the chain idempotent
+// across redeliveries and crashes.
+func (s *Store) AppendMessageOnce(ctx context.Context, m Message) (Message, bool, error) {
+	if m.ID == "" {
+		m.ID = fmt.Sprintf("m_%d", time.Now().UnixNano())
+	}
+	if m.PrevID == "" {
+		tip, err := s.AgentTip(ctx, m.AgentID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return m, false, err
+		}
+		m.PrevID = tip
+	}
+	inserted, created, err := s.InsertMessage(ctx, m)
+	if err != nil {
+		return m, false, err
+	}
+	if created {
+		if err := s.AppendTip(ctx, m.AgentID, inserted.ID); err != nil {
+			return inserted, false, err
+		}
+	}
+	return inserted, created, nil
 }
 
 // AppendMessage appends a new message at the agent's chain tip and advances the

@@ -193,36 +193,42 @@ func (b *arpBridge) handleResult(data []byte) {
 	if p.Error != nil {
 		errJSON, _ = json.Marshal(p.Error)
 	}
-	updated, err := b.core.db.FinishInvocation(ctx, env.CallID, status, p.Result, errJSON)
+	// Finish the invocation and record its pending notification in the
+	// transactional outbox atomically: a crash after this commit still delivers
+	// the result on the next boot (the outbox dispatcher publishes unsent rows).
+	body, _ := json.Marshal(map[string]any{
+		"call_id": env.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+		"method": inv.Method, "ok": p.OK, "result": rawOrNil(p.Result), "error": p.Error, "role": p.Role,
+	})
+	obID := store.OutboxResultID(env.CallID)
+	updated, err := b.core.db.FinishInvocationAndOutbox(ctx, env.CallID, status, p.Result, errJSON, store.OutboxItem{
+		ID: obID, AgentID: inv.AgentID, Source: "resource", Kind: "result", Body: string(body),
+		CallID: env.CallID, DedupKey: obID,
+	})
 	if err != nil || !updated {
 		return // duplicate / already terminal
 	}
-	// Child resources (branch, PR, issue) returned by a resource method: add
-	// them to the calling agent's account for that service automatically
-	// (provider creates/updates the account's resource list).
+	// Child resources (branch, PR, issue) returned by a resource method: add them to
+	// the calling agent's account for that service automatically (provider
+	// creates/updates the account's resource list).
 	if p.OK && len(p.Result) > 0 {
 		var res map[string]any
 		if json.Unmarshal(p.Result, &res) == nil {
 			for key, typ := range map[string]string{"branch_resource_id": "github.branch", "pr_resource_id": "github.pr", "issue_resource_id": "github.issue"} {
 				if rid, _ := res[key].(string); rid != "" {
-					role := "developer"
-					if typ == "github.issue" {
-						role = "developer"
-					}
-					_, _ = b.core.addAccountResource(ctx, inv.AgentID, inv.ServiceID, typ, rid, role, "", 0, "auto")
+					_, _ = b.core.addAccountResource(ctx, inv.AgentID, inv.ServiceID, typ, rid, "developer", "", 0, "auto")
 				}
 			}
 		}
 	}
-	body, _ := json.Marshal(map[string]any{
-		"call_id": env.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
-		"method": inv.Method, "ok": p.OK, "result": rawOrNil(p.Result), "error": p.Error, "role": p.Role,
-	})
 	if p.Error != nil && p.Error.Code == arp.ErrAPIChanged {
 		b.core.noteAPIChanged(inv.ServiceID)
 	}
-	_ = b.core.q.Publish(ctx, mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
-		Body: body, CallID: env.CallID, DedupKey: "result:" + env.CallID})
+	// Publish immediately (low latency); if it fails the outbox loop retries.
+	if err := b.core.q.Publish(ctx, mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
+		Body: body, CallID: env.CallID, DedupKey: obID}); err == nil {
+		_ = b.core.db.MarkOutboxSent(ctx, obID)
+	}
 }
 
 func rawOrNil(r json.RawMessage) any {
@@ -419,12 +425,19 @@ var _ = strings.TrimSpace
 
 func (c *Core) failInvocation(inv store.Invocation, msg string) error {
 	errJSON, _ := json.Marshal(arp.Error{Code: arp.ErrUnavailable, Message: msg})
-	ok, _ := c.db.FinishInvocation(context.Background(), inv.CallID, "failed", nil, errJSON)
+	body, _ := json.Marshal(map[string]any{"call_id": inv.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+		"method": inv.Method, "ok": false, "error": map[string]any{"code": arp.ErrUnavailable, "message": msg}})
+	obID := store.OutboxResultID(inv.CallID)
+	ok, _ := c.db.FinishInvocationAndOutbox(context.Background(), inv.CallID, "failed", nil, errJSON, store.OutboxItem{
+		ID: obID, AgentID: inv.AgentID, Source: "resource", Kind: "result", Body: string(body),
+		CallID: inv.CallID, DedupKey: obID,
+	})
 	if !ok {
 		return nil
 	}
-	body, _ := json.Marshal(map[string]any{"call_id": inv.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
-		"method": inv.Method, "ok": false, "error": map[string]any{"code": arp.ErrUnavailable, "message": msg}})
-	return c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
-		Body: body, CallID: inv.CallID, DedupKey: "result:" + inv.CallID})
+	if err := c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
+		Body: body, CallID: inv.CallID, DedupKey: obID}); err == nil {
+		_ = c.db.MarkOutboxSent(context.Background(), obID)
+	}
+	return nil
 }

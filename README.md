@@ -250,6 +250,35 @@ The pod's cgroup limit is 16 GiB memory and 4 CPU cores (the host has ~2 TiB RAM
 Each workspace VM requests 1 GiB + 0.5 vCPU, so roughly 10–12 VMs fit in the
 pod at once; the workspace service currently starts VMs lazily on first use.
 
+## Crash recovery & messaging (JetStream queue + DB claim/outbox)
+
+NATS JetStream stays the inbox queue and the ARP resource bus; the **recovery
+state lives in the database** so a restart resumes interrupted turns without
+waiting for NATS timeouts or a shutdown hook:
+
+- **Turn claim** (`agents.claim_at/claim_owner/claim_expires_at`): written by a
+  conditional UPDATE when a turn starts (DB lease, optimistic CAS — no KV
+  dependency). Terminal turns release it and reset `resume_attempts`; a crash
+  or SIGTERM leaves it behind (shutdown marks it expired), which is the
+  durable "turn was in flight" signature.
+- **Recovery on boot** (`recoverOnBoot`): scans claimed agents, bumps the
+  per-turn `resume_attempts` budget (default 10), publishes a synthetic
+  `"The server restarted while you were working. Continue from where you left
+  off without repeating completed work."` inbox message (dedup key per claim),
+  and resumes the turn. Over budget → terminal system message + claim cleared
+  (no crash loop). `scanOnce` also retries orphaned claims periodically.
+- **Idempotent inbox fold**: an inbox message's stable id (producer `DedupKey`,
+  else JetStream stream sequence) derives the message id (`im_<id>`), so a
+  redelivered message after a crash does not duplicate the user message;
+  `agent_inbox_seen` records folded ids.
+- **Transactional outbox**: `FinishInvocationAndOutbox` commits the invocation
+  terminal state and its pending result notification together; the outbox
+  dispatcher (500ms, and on boot) publishes unsent rows and marks them sent —
+  a crash between DB commit and NATS publish no longer loses the result.
+- **Graceful shutdown**: SIGTERM/SIGINT → HTTP shutdown → stop runtime (claims
+  kept, marked expired) → close NATS → close SQLite.
+- Inbox stream `MaxAge` widened to 30 days.
+
 ## Messaging: NATS JetStream (no Redis, no Lua)
 
 - **Turn lease** = JetStream KV bucket `easy-agent-leases` (TTL 30s); `Create` claims, `Update` with

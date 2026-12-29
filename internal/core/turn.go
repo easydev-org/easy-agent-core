@@ -176,9 +176,21 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		return endError, err
 	}
 	history := rebuildChain(msgs)
+	// Fold the drained inbox batch into the message chain idempotently: the
+	// message id is derived from the inbox message's stable id (DedupKey or
+	// JetStream stream sequence), so a redelivered message after a crash does
+	// not append a duplicate user message.
 	for _, it := range items {
-		m, err := c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "user", Content: it.Body})
-		if err == nil {
+		mid := "im_" + it.ID()
+		if it.ID() == "" {
+			mid = ""
+		}
+		role := "user"
+		if it.Source == "system" && it.Kind == "system" {
+			role = "system"
+		}
+		m, created, err := c.db.AppendMessageOnce(ctx, store.Message{ID: mid, AgentID: agent.ID, Role: role, Content: it.Body})
+		if err == nil && created {
 			history = append(history, llm.Message{Role: llm.RoleUser, Content: formatInboxMessage(it, m.ID)})
 		}
 	}
@@ -401,6 +413,18 @@ func chainToLLM(msgs []store.Message) []llm.Message {
 		var c map[string]any
 		_ = json.Unmarshal(m.Content, &c)
 		switch m.Role {
+		case "system":
+			// System/synthetic messages (e.g. the post-restart continue notice)
+			// are surfaced to the model as user-role context lines so they are
+			// part of the next step's history.
+			text, _ := c["text"].(string)
+			if text == "" {
+				text, _ = c["content"].(string)
+			}
+			if text == "" {
+				text = string(m.Content)
+			}
+			out = append(out, llm.Message{Role: llm.RoleUser, Content: "[system] " + text})
 		case "user":
 			text, _ := c["text"].(string)
 			if text == "" {

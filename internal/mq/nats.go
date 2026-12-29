@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	streamName = "AGENT_INBOX"
+	streamName  = "AGENT_INBOX"
 	leaseBucket = "easy-agent-leases"
 	wakeSubject = "agent.wake.*"
 )
@@ -27,10 +27,10 @@ type NATS struct {
 	js jetstream.JetStream
 	kv jetstream.KeyValue
 
-	mu    sync.Mutex
-	cons  map[string]jetstream.Consumer // agentID -> durable consumer
-	subs  map[string]jetstream.ConsumeContext
-	wake  chan string
+	mu   sync.Mutex
+	cons map[string]jetstream.Consumer // agentID -> durable consumer
+	subs map[string]jetstream.ConsumeContext
+	wake chan string
 }
 
 // NewNATS connects to NATS. It is a hard dependency: any error is returned and
@@ -50,7 +50,7 @@ func NewNATS(url string) (*NATS, error) {
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:     streamName,
 		Subjects: []string{"agent.inbox.*"},
-		MaxAge:   24 * time.Hour,
+		MaxAge:   30 * 24 * time.Hour,
 		MaxMsgs:  100000,
 		Storage:  jetstream.FileStorage,
 	}); err != nil {
@@ -58,10 +58,10 @@ func NewNATS(url string) (*NATS, error) {
 		return nil, fmt.Errorf("jetstream stream: %w", err)
 	}
 	kv, err := js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket:      leaseBucket,
-		TTL:         30 * time.Second,
+		Bucket:       leaseBucket,
+		TTL:          30 * time.Second,
 		MaxValueSize: 256,
-		History:     1,
+		History:      1,
 	})
 	if err != nil {
 		nc.Close()
@@ -179,8 +179,12 @@ func (q *NATS) Fetch(ctx context.Context, agentID string, max int, wait time.Dur
 		_ = json.Unmarshal(m.Data(), &wire)
 		jm := m
 		ack := func() error { return jm.Ack() }
+		var seq uint64
+		if md, merr := jm.Metadata(); merr == nil && md != nil {
+			seq = md.Sequence.Stream
+		}
 		out = append(out, Message{
-			StreamSeq: 0, AgentID: wire.AgentID, Source: wire.Source, Kind: wire.Kind,
+			StreamSeq: seq, AgentID: wire.AgentID, Source: wire.Source, Kind: wire.Kind,
 			Body: wire.Body, CallID: wire.CallID, DedupKey: wire.DedupKey, ack: ack,
 		})
 	}

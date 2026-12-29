@@ -102,6 +102,10 @@ func (s *Store) ensureTipColumn(ctx context.Context) error {
 		{"todo_updated_at", `ALTER TABLE agents ADD COLUMN todo_updated_at TEXT NOT NULL DEFAULT ''`},
 		{"todo_token_mark", `ALTER TABLE agents ADD COLUMN todo_token_mark INTEGER NOT NULL DEFAULT 0`},
 		{"last_report_at", `ALTER TABLE agents ADD COLUMN last_report_at TEXT NOT NULL DEFAULT ''`},
+		{"claim_at", `ALTER TABLE agents ADD COLUMN claim_at INTEGER NOT NULL DEFAULT 0`},
+		{"claim_owner", `ALTER TABLE agents ADD COLUMN claim_owner TEXT NOT NULL DEFAULT ''`},
+		{"claim_expires_at", `ALTER TABLE agents ADD COLUMN claim_expires_at INTEGER NOT NULL DEFAULT 0`},
+		{"resume_attempts", `ALTER TABLE agents ADD COLUMN resume_attempts INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := addCol(c.col, c.ddl); err != nil {
 			return err

@@ -13,6 +13,8 @@ import (
 
 // Message is one inbox item.
 type Message struct {
+	// StreamSeq is the JetStream stream sequence (stable across redeliveries of
+	// the same message). Used as the inbox idempotency key when DedupKey is empty.
 	StreamSeq uint64          `json:"stream_seq"`
 	AgentID   string          `json:"agent_id"`
 	Source    string          `json:"source"`
@@ -22,6 +24,33 @@ type Message struct {
 	DedupKey  string          `json:"dedup_key,omitempty"`
 	// ack acknowledges the message (JetStream ack).
 	ack func() error
+}
+
+// ID returns a stable idempotency key for this inbox message: the producer's
+// DedupKey when set, otherwise the JetStream stream sequence (same on every
+// redelivery of the same message).
+func (m *Message) ID() string {
+	if m.DedupKey != "" {
+		return m.DedupKey
+	}
+	if m.StreamSeq > 0 {
+		return "seq:" + itoa(m.StreamSeq)
+	}
+	return ""
+}
+
+func itoa(n uint64) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }
 
 // Ack acknowledges delivery. Safe to call once.
