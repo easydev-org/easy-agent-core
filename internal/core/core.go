@@ -217,6 +217,13 @@ func (c *Core) dispatchOutbox() {
 func (c *Core) recoverOnBoot() {
 	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 	defer cancel()
+	// The event log is the source of truth: first repair any projection lag
+	// (a crash between event append and projection, or mid-projection).
+	if n, err := c.db.ProjectAllPending(ctx); err != nil {
+		slog.Warn("recover: project pending events", "err", err)
+	} else if n > 0 {
+		slog.Info("recover: projected pending events", "events", n)
+	}
 	claimed, err := c.db.ListClaimedAgents(ctx)
 	if err != nil {
 		slog.Warn("recover: list claimed", "err", err)

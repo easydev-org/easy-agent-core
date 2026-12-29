@@ -106,11 +106,19 @@ func (s *Store) ensureTipColumn(ctx context.Context) error {
 		{"claim_owner", `ALTER TABLE agents ADD COLUMN claim_owner TEXT NOT NULL DEFAULT ''`},
 		{"claim_expires_at", `ALTER TABLE agents ADD COLUMN claim_expires_at INTEGER NOT NULL DEFAULT 0`},
 		{"resume_attempts", `ALTER TABLE agents ADD COLUMN resume_attempts INTEGER NOT NULL DEFAULT 0`},
+		{"event_seq", `ALTER TABLE agents ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0`},
+		{"projected_seq", `ALTER TABLE agents ADD COLUMN projected_seq INTEGER NOT NULL DEFAULT 0`},
 	} {
 		if err := addCol(c.col, c.ddl); err != nil {
 			return err
 		}
 	}
+	// Event log is the source of truth: databases created before agent_events
+	// have messages/reports/usage with no events. Backfill projected_seq to
+	// event_seq (0) so the projector treats the legacy rows as already applied;
+	// new mutations append events from seq 1. (No synthetic backfill events:
+	// the existing rows are preserved as the initial projection.)
+	_, _ = s.db.ExecContext(ctx, `UPDATE agents SET event_seq=0, projected_seq=0 WHERE event_seq=0 AND projected_seq=0`)
 	// Backfill: agents without a tip point at their newest message.
 	_, _ = s.db.ExecContext(ctx, `UPDATE agents SET tip_id = COALESCE(
 		(SELECT id FROM agent_messages m WHERE m.agent_id = agents.id ORDER BY m.seq DESC LIMIT 1), '')

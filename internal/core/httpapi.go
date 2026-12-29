@@ -310,7 +310,7 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 			}
 			newTip = m.PrevID
 		}
-		if err := c.db.SetTip(ctx, id, newTip); err != nil {
+		if err := c.db.SetTipEvent(ctx, id, newTip); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
 		}

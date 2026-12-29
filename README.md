@@ -275,6 +275,14 @@ waiting for NATS timeouts or a shutdown hook:
   terminal state and its pending result notification together; the outbox
   dispatcher (500ms, and on boot) publishes unsent rows and marks them sent —
   a crash between DB commit and NATS publish no longer loses the result.
+- **Event log is the single source of truth**: `agent_events(agent_id, seq,
+  type, data)` is an append-only log; `agent_messages` + `agents.tip_id`,
+  `reports` and `agent_usage` are **projections** rebuilt from it in seq order.
+  Every mutation appends an event and projects pending events
+  (`message.appended`, `tip.set`, `report.added`, `usage.added`); the projector
+  is idempotent (tracked by `agents.projected_seq`) and a boot sweep
+  (`ProjectAllPending`) repairs a crash between append and projection or
+  mid-projection. No triggers/views/LISTEN-NOTIFY.
 - **Graceful shutdown**: SIGTERM/SIGINT → HTTP shutdown → stop runtime (claims
   kept, marked expired) → close NATS → close SQLite.
 - Inbox stream `MaxAge` widened to 30 days.

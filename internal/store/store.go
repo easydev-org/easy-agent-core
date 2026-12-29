@@ -147,6 +147,14 @@ CREATE TABLE IF NOT EXISTS resource_requests (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS agent_events (
+  agent_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  data TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (agent_id, seq)
+);
 CREATE TABLE IF NOT EXISTS agent_inbox_seen (
   agent_id TEXT NOT NULL,
   msg_id TEXT NOT NULL,
@@ -196,6 +204,11 @@ func (s *Store) CreateAgent(ctx context.Context, id, name, model, prompt string,
 	_, err := s.db.ExecContext(ctx, `INSERT INTO agents(id,name,model,system_prompt,online) VALUES(?,?,?,?,?)
 		ON CONFLICT (id) DO UPDATE SET name=excluded.name, model=excluded.model, system_prompt=excluded.system_prompt, online=excluded.online, updated_at=CURRENT_TIMESTAMP`,
 		id, name, model, prompt, b2i(online))
+	if err == nil {
+		// Rebuild the projection if the event log is ahead of it (e.g. the agent
+		// row was deleted and re-created while events survived).
+		_, _ = s.ProjectPending(ctx, id)
+	}
 	if err != nil {
 		return Agent{}, err
 	}
@@ -257,13 +270,19 @@ func (s *Store) DeleteAgent(ctx context.Context, id string) error {
 	return err
 }
 
-// AppendMessageOnce is AppendMessage that also reports whether a new row was
-// created. With a caller-supplied deterministic ID (e.g. derived from an inbox
-// message id) it makes folding an inbox message into the chain idempotent
-// across redeliveries and crashes.
+// AppendMessageOnce appends a message to the agent's conversation by appending
+// a message.appended event (the source of truth) and projecting it. Returns
+// created=false when a message with this id already exists (idempotent replay
+// of a redelivered inbox message). If m.PrevID is empty the current tip is
+// captured at append time.
 func (s *Store) AppendMessageOnce(ctx context.Context, m Message) (Message, bool, error) {
 	if m.ID == "" {
 		m.ID = fmt.Sprintf("m_%d", time.Now().UnixNano())
+	}
+	if existing, err := s.GetMessage(ctx, m.AgentID, m.ID); err != nil {
+		return m, false, err
+	} else if existing != nil {
+		return *existing, false, nil
 	}
 	if m.PrevID == "" {
 		tip, err := s.AgentTip(ctx, m.AgentID)
@@ -272,41 +291,37 @@ func (s *Store) AppendMessageOnce(ctx context.Context, m Message) (Message, bool
 		}
 		m.PrevID = tip
 	}
-	inserted, created, err := s.InsertMessage(ctx, m)
+	content := m.Content
+	if len(content) == 0 {
+		content = json.RawMessage(`{}`)
+	}
+	if _, err := s.AppendEventAndProject(ctx, m.AgentID, EvMessageAppended, map[string]any{
+		"id": m.ID, "prev_id": m.PrevID, "role": m.Role, "content": content,
+	}); err != nil {
+		return m, false, err
+	}
+	inserted, err := s.GetMessage(ctx, m.AgentID, m.ID)
 	if err != nil {
 		return m, false, err
 	}
-	if created {
-		if err := s.AppendTip(ctx, m.AgentID, inserted.ID); err != nil {
-			return inserted, false, err
-		}
+	if inserted == nil {
+		return m, false, fmt.Errorf("message %s not projected", m.ID)
 	}
-	return inserted, created, nil
+	return *inserted, true, nil
 }
 
-// AppendMessage appends a new message at the agent's chain tip and advances the
-// tip. If m.PrevID is empty the current tip is used.
+// AppendMessage appends a new message at the agent's chain tip (event-sourced:
+// appends a message.appended event and projects it). If m.PrevID is empty the
+// current tip is used.
 func (s *Store) AppendMessage(ctx context.Context, m Message) (Message, error) {
-	if m.ID == "" {
-		m.ID = fmt.Sprintf("m_%d", time.Now().UnixNano())
-	}
-	if m.PrevID == "" {
-		tip, err := s.AgentTip(ctx, m.AgentID)
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return m, err
-		}
-		m.PrevID = tip
-	}
-	inserted, created, err := s.InsertMessage(ctx, m)
-	if err != nil {
-		return m, err
-	}
-	if created {
-		if err := s.AppendTip(ctx, m.AgentID, inserted.ID); err != nil {
-			return inserted, err
-		}
-	}
-	return inserted, nil
+	msg, _, err := s.AppendMessageOnce(ctx, m)
+	return msg, err
+}
+
+// SetTipEvent moves the chain tip via a tip.set event (undo/fork).
+func (s *Store) SetTipEvent(ctx context.Context, agentID, tipID string) error {
+	_, err := s.AppendEventAndProject(ctx, agentID, EvTipSet, map[string]any{"tip_id": tipID})
+	return err
 }
 
 // Messages returns the agent's current visible chain (oldest-first, up to
@@ -343,7 +358,10 @@ func (s *Store) GetPlan(ctx context.Context, agentID string) (json.RawMessage, e
 
 func (s *Store) AddReport(ctx context.Context, agentID string, body json.RawMessage) (string, error) {
 	id := fmt.Sprintf("r_%d", time.Now().UnixNano())
-	_, err := s.db.ExecContext(ctx, `INSERT INTO reports(id,agent_id,body) VALUES(?,?,?)`, id, agentID, string(body))
+	if len(body) == 0 {
+		body = json.RawMessage(`{}`)
+	}
+	_, err := s.AppendEventAndProject(ctx, agentID, EvReportAdded, map[string]any{"id": id, "body": body})
 	return id, err
 }
 
@@ -681,7 +699,7 @@ func (s *Store) CreateFork(ctx context.Context, id, name, model, prompt string, 
 	if contextLimit > 0 {
 		_ = s.SetContextLimit(ctx, id, contextLimit)
 	}
-	if err := s.SetTip(ctx, id, forkTip); err != nil {
+	if err := s.SetTipEvent(ctx, id, forkTip); err != nil {
 		return a, err
 	}
 	if parent, perr := s.GetAgent(ctx, id); perr == nil {

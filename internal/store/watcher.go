@@ -131,9 +131,7 @@ func (s *Store) InFlightInvocations(ctx context.Context, agentID string) (int, e
 
 // AddUsage accumulates LLM token usage for the agent.
 func (s *Store) AddUsage(ctx context.Context, agentID string, input, output int64) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO agent_usage(agent_id,input_tokens,output_tokens) VALUES(?,?,?)
-		ON CONFLICT(agent_id) DO UPDATE SET input_tokens=input_tokens+excluded.input_tokens, output_tokens=output_tokens+excluded.output_tokens, updated_at=CURRENT_TIMESTAMP`,
-		agentID, input, output)
+	_, err := s.AppendEventAndProject(ctx, agentID, EvUsageAdded, map[string]any{"input": input, "output": output})
 	return err
 }
 

@@ -257,3 +257,8 @@ func (s *Store) ExpireClaimForTest(ctx context.Context, agentID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE agents SET claim_expires_at=1 WHERE id=?`, agentID)
 	return err
 }
+
+// ExecForTest runs a raw SQL statement (tests only).
+func (s *Store) ExecForTest(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	return s.db.ExecContext(ctx, q, args...)
+}
