@@ -88,7 +88,7 @@ func main() {
 	pcancel()
 	defer q.Close()
 
-	c := core.New(core.Config{LLMBaseURL: *llmBase, LLMAPIKey: *llmKey, Model: *model, WorkspaceURL: *wsURL, ScanEvery: *scan, FilesDir: filepath.Join(*dataDir, "files"), FilesURL: addrToURL(*addr)}, db, q)
+	c := core.New(core.Config{LLMBaseURL: *llmBase, LLMAPIKey: *llmKey, Model: *model, WorkspaceURL: *wsURL, ScanEvery: *scan, FilesDir: filepath.Join(*dataDir, "files"), FilesURL: addrToURL(*addr), WebUIDir: *webuiDir}, db, q)
 	c.Start()
 	slog.Info("easy-agent listening", "addr", *addr)
 	httpSrv := &http.Server{Addr: *addr, Handler: c.Handler()}

@@ -217,7 +217,7 @@ func TestStreamProtocol(t *testing.T) {
 		if f.Event == "text-delta" || f.Event == "reasoning-delta" {
 			t.Fatalf("replay must not contain ephemeral deltas: %+v", f)
 		}
-		if f.Seq <= maxDurable-2 {
+		if f.Seq > 0 && f.Seq <= maxDurable-2 {
 			t.Fatalf("replay returned seq %d <= anchor %d", f.Seq, maxDurable-2)
 		}
 	}

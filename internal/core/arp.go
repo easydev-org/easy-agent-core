@@ -75,6 +75,19 @@ func (c *Core) startARP(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	progCons, err := js.CreateOrUpdateConsumer(ctx, "RES_RESULT", jetstream.ConsumerConfig{
+		Durable: "core-progress", FilterSubject: "agent.res.*.progress", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
+		DeliverPolicy: jetstream.DeliverNewPolicy,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := progCons.Consume(func(m jetstream.Msg) {
+		b.handleProgress(m.Data())
+		_ = m.Ack()
+	}); err != nil {
+		return err
+	}
 	evCons, err := js.CreateOrUpdateConsumer(ctx, "RES_EVENT", jetstream.ConsumerConfig{
 		Durable: "core-events", FilterSubject: "agent.res.*.event", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
 	})
@@ -238,6 +251,42 @@ func rawOrNil(r json.RawMessage) any {
 	var v any
 	_ = json.Unmarshal(r, &v)
 	return v
+}
+
+// handleProgress forwards a resource service's in-flight progress envelope to
+// the agent that owns the invocation, as a live-only (ephemeral) tool-progress
+// frame. It is display-only: the final result still arrives through the
+// durable tool.result event / result message.
+func (b *arpBridge) handleProgress(data []byte) {
+	var env arp.Envelope
+	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeProgress || env.CallID == "" {
+		return
+	}
+	var p arp.ProgressPayload
+	if json.Unmarshal(env.Payload, &p) != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inv, err := b.core.db.GetInvocation(ctx, env.CallID)
+	if err != nil || inv.AgentID == "" {
+		return
+	}
+	params := map[string]any{
+		"call_id": env.CallID, "toolCallId": env.CallID,
+		"name": inv.Method, "method": inv.Method,
+		"resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+	}
+	if p.Percent != 0 {
+		params["percent"] = p.Percent
+	}
+	if p.Message != "" {
+		params["message"] = p.Message
+	}
+	if len(p.Extra) > 0 {
+		params["metadata"] = p.Extra
+	}
+	b.core.emitEphemeral(inv.AgentID, "tool-progress", params)
 }
 
 func (b *arpBridge) handleEvent(data []byte) {

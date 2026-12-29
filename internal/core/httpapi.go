@@ -18,7 +18,7 @@ import (
 func (c *Core) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "replica": c.cfg.ReplicaID})
+		writeJSON(w, 200, map[string]any{"ok": true, "replica": c.cfg.ReplicaID, "webui_build": c.webuiBuild()})
 	})
 	mux.HandleFunc("/v1/agents", c.handleAgents)
 	mux.HandleFunc("/v1/agents/", c.handleAgent)
@@ -33,11 +33,9 @@ func (c *Core) Handler() http.Handler {
 	mux.HandleFunc("/v1/watchers/", c.handleWatchers)
 	mux.HandleFunc("/v1/sidetalks", c.handleSidetalk)
 	mux.HandleFunc("/v1/sidetalks/", c.handleSidetalk)
-	if dir := os.Getenv("WEBUI_DIR"); dir != "" {
-		fs := http.FileServer(http.Dir(dir))
-		mux.HandleFunc("/webui/", func(w http.ResponseWriter, r *http.Request) {
-			http.StripPrefix("/webui/", fs).ServeHTTP(w, r)
-		})
+	mux.HandleFunc("/v1/events", c.handleGlobalEvents)
+	if c.cfg.WebUIDir != "" || os.Getenv("WEBUI_DIR") != "" {
+		mux.HandleFunc("/webui/", c.handleWebUI)
 		// optional root redirect for convenience
 		mux.HandleFunc("/webui", func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/webui/", http.StatusFound)

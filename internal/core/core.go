@@ -34,9 +34,11 @@ type Config struct {
 	// orphaned by a crash/restart is resumed before it is terminalized.
 	ResumeMaxAttempts int
 	ServiceToken      string
-	WorkspaceURL      string // resource service URL override by service id is via RESOURCE_URL_<SERVICE>
-	FilesDir          string // local disk dir for the public file service
-	FilesURL          string // public file service base URL (default http://127.0.0.1:8080)
+	WorkspaceURL      string        // resource service URL override by service id is via RESOURCE_URL_<SERVICE>
+	FilesDir          string        // local disk dir for the public file service
+	FilesURL          string        // public file service base URL (default http://127.0.0.1:8080)
+	WebUIDir          string        // webui dist directory served at /webui/ (empty = WEBUI_DIR env)
+	WebUIPoll         time.Duration // webui dist poll interval (default 3s)
 }
 
 // Core is the agent runtime.
@@ -52,6 +54,7 @@ type Core struct {
 	arp     *arpBridge
 	files   *fileService
 	hub     *eventHub
+	global  *globalHub
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -78,7 +81,7 @@ func New(cfg Config, db *store.Store, q mq.Queue) *Core {
 		cfg.ReplicaID = fmt.Sprintf("%s-%d", h, os.Getpid())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Core{cfg: cfg, db: db, q: q, running: map[string]bool{}, svc: map[string]arp.Manifest{}, hub: newEventHub(), ctx: ctx, cancel: cancel}
+	c := &Core{cfg: cfg, db: db, q: q, running: map[string]bool{}, svc: map[string]arp.Manifest{}, hub: newEventHub(), global: newGlobalHub(), ctx: ctx, cancel: cancel}
 	if cfg.FilesDir != "" {
 		c.files = newFileService(db, cfg.FilesDir)
 	}
@@ -99,6 +102,7 @@ func (c *Core) Start() {
 	go c.loadServices()
 	go c.outboxLoop()
 	c.startEventListener()
+	go c.watchWebUI()
 	go c.recoverOnBoot()
 }
 

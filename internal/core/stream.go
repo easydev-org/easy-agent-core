@@ -217,10 +217,11 @@ func (c *Core) handleEvents(w http.ResponseWriter, r *http.Request, agentID stri
 		fl.Flush()
 		return nil
 	}
-	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+	// Handshake frame (same as the global stream's connected): tells the client
+	// the stream is open and which frontend build is being served.
+	if err := writeFrame(streamFrame{Event: "connected", Params: map[string]any{"build": c.webuiBuild(), "agent_id": agentID}, At: time.Now().UnixMilli()}); err != nil {
 		return
 	}
-	fl.Flush()
 
 	// Replay durable frames from the event log (source of truth).
 	lastSeq := since

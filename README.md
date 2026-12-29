@@ -298,6 +298,16 @@ waiting for NATS timeouts or a shutdown hook:
   step message/events are the durable boundary. `execution.ended` (status idle)
   is written before the claim is released so a next turn's `execution.started`
   cannot land first.
+- **Global stream & frontend updates**: `GET /v1/events` (SSE) sends a
+  `connected {build}` handshake then `webui-updated {build}` whenever
+  `WEBUI_DIR/index.html` changes (hash polled every 3s, `WebUIPoll`), so an
+  already-open page knows a new frontend build was dropped in and can reload.
+  `/webui/index.html` is served `Cache-Control: no-cache`; Vite hashed assets
+  are `immutable`. `/healthz` exposes `webui_build`.
+- **Tool progress**: the core consumes ARP `agent.res.*.progress` envelopes
+  (`core-progress` consumer) and forwards them to the owning agent as a
+  live-only ephemeral `tool-progress {call_id, name, percent, message,
+  metadata}` frame.
 - **Graceful shutdown**: SIGTERM/SIGINT → HTTP shutdown → stop runtime (claims
   kept, marked expired) → close NATS → close SQLite.
 - Inbox stream `MaxAge` widened to 30 days.
