@@ -277,23 +277,27 @@ waiting for NATS timeouts or a shutdown hook:
   a crash between DB commit and NATS publish no longer loses the result.
 - **Event log is the single source of truth**: `agent_events(agent_id, seq,
   type, data)` is an append-only log; `agent_messages` + `agents.tip_id`,
-  `reports` and `agent_usage` are **projections** rebuilt from it in seq order.
-  Every mutation appends an event and projects pending events
-  (`message.appended`, `tip.set`, `report.added`, `usage.added`); the projector
-  is idempotent (tracked by `agents.projected_seq`) and a boot sweep
-  (`ProjectAllPending`) repairs a crash between append and projection or
-  mid-projection. No triggers/views/LISTEN-NOTIFY.
+  `reports`, `agent_usage`, `plans`, `agent_executions`, `agent_steps` and
+  `agent_tool_calls` are **projections** rebuilt from it in seq order.
+  Durable events (the minimal subset of opencode's 49 durable session events):
+  `message.appended`, `tip.set`, `report.added`, `usage.added`, `synthetic`,
+  `execution.started`, `execution.ended`, `step.started`, `step.ended`,
+  `tool.called`, `tool.result`, `compacted`, `todo.set`. Every mutation appends
+  an event and projects pending events; the projector is idempotent (tracked by
+  `agents.projected_seq`) and a boot sweep (`ProjectAllPending`) repairs a crash
+  between append and projection or mid-projection. No triggers/views/LISTEN-NOTIFY.
 - **Streaming UI protocol (SSE)**: `GET /v1/agents/{id}/events` streams the
   same two-layer contract as the legacy easyagent `WatchSession`: **durable**
   frames are projections of `agent_events` (`message-added`, `chain-changed`,
-  `report-added`, `usage-updated`) carrying the event `seq`, replayed from the
-  log on reconnect (`?since=<seq>`, or `?since_msg=<message_id>` after a page
-  refresh); **ephemeral** frames (`status busy/idle`, `start-step`,
-  `text-delta`, `reasoning-delta`, `tool-call/input-*`, `tool-result`,
-  `finish-step`, `error`, `retry`, `compacted`, `turn-complete`) are live-only,
-  carry no `seq` and are never persisted — the finished step message is the
-  durable boundary. `status:idle` is emitted before the claim is released so a
-  next turn's `busy` cannot land first.
+  `report-added`, `usage-updated`, `status` busy/idle, `start-step`,
+  `finish-step`, `tool-call`, `tool-result`, `compacted`, `todo-updated`)
+  carrying the event `seq`, replayed from the log on reconnect (`?since=<seq>`,
+  or `?since_msg=<message_id>` after a page refresh); **ephemeral** frames
+  (`text-delta`, `reasoning-delta`, `tool-input-start/delta/end`, `error`,
+  `retry`) are live-only, carry no `seq` and are never persisted — the finished
+  step message/events are the durable boundary. `execution.ended` (status idle)
+  is written before the claim is released so a next turn's `execution.started`
+  cannot land first.
 - **Graceful shutdown**: SIGTERM/SIGINT → HTTP shutdown → stop runtime (claims
   kept, marked expired) → close NATS → close SQLite.
 - Inbox stream `MaxAge` widened to 30 days.

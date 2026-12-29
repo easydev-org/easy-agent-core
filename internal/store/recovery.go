@@ -262,3 +262,8 @@ func (s *Store) ExpireClaimForTest(ctx context.Context, agentID string) error {
 func (s *Store) ExecForTest(ctx context.Context, q string, args ...any) (sql.Result, error) {
 	return s.db.ExecContext(ctx, q, args...)
 }
+
+// QueryRowForTest scans a single-row raw SQL query (tests only).
+func (s *Store) QueryRowForTest(ctx context.Context, q string, dest ...any) error {
+	return s.db.QueryRowContext(ctx, q).Scan(dest...)
+}

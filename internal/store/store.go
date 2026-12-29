@@ -161,6 +161,43 @@ CREATE TABLE IF NOT EXISTS agent_events (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (agent_id, seq)
 );
+CREATE TABLE IF NOT EXISTS agent_executions (
+  agent_id TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  reason TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  ended_at TEXT,
+  PRIMARY KEY (agent_id, run_id)
+);
+CREATE TABLE IF NOT EXISTS agent_steps (
+  agent_id TEXT NOT NULL,
+  step_id TEXT NOT NULL,
+  message_id TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  step_index INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'running',
+  finish_reason TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (agent_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS agent_tool_calls (
+  agent_id TEXT NOT NULL,
+  call_id TEXT NOT NULL,
+  step_id TEXT NOT NULL DEFAULT '',
+  message_id TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  args TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'called',
+  content TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (agent_id, call_id)
+);
 CREATE TABLE IF NOT EXISTS agent_inbox_seen (
   agent_id TEXT NOT NULL,
   msg_id TEXT NOT NULL,
@@ -330,6 +367,77 @@ func (s *Store) SetTipEvent(ctx context.Context, agentID, tipID string) error {
 	return err
 }
 
+// AppendSynthetic appends a system-injected message via a synthetic event
+// (restart notices, resume-budget exhaustion, etc.). Idempotent by ID.
+func (s *Store) AppendSynthetic(ctx context.Context, m Message) (Message, bool, error) {
+	if m.ID == "" {
+		m.ID = fmt.Sprintf("syn_%d", time.Now().UnixNano())
+	}
+	if existing, err := s.GetMessage(ctx, m.AgentID, m.ID); err != nil {
+		return m, false, err
+	} else if existing != nil {
+		return *existing, false, nil
+	}
+	if m.PrevID == "" {
+		tip, err := s.AgentTip(ctx, m.AgentID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return m, false, err
+		}
+		m.PrevID = tip
+	}
+	content := m.Content
+	if len(content) == 0 {
+		content = json.RawMessage(`{}`)
+	}
+	var text string
+	var cm map[string]any
+	if json.Unmarshal(content, &cm) == nil {
+		text, _ = cm["text"].(string)
+	}
+	if _, err := s.AppendEventAndProject(ctx, m.AgentID, EvSynthetic, map[string]any{
+		"id": m.ID, "prev_id": m.PrevID, "text": text, "content": content,
+	}); err != nil {
+		return m, false, err
+	}
+	// A synthetic message that carries a report body (budget-exhausted
+	// terminal notice) also refreshes the last-report clock.
+	if cm != nil && cm["content"] != nil {
+		_ = s.SetLastReportAt(ctx, m.AgentID)
+	}
+	inserted, err := s.GetMessage(ctx, m.AgentID, m.ID)
+	if err != nil {
+		return m, false, err
+	}
+	if inserted == nil {
+		return m, false, fmt.Errorf("synthetic %s not projected", m.ID)
+	}
+	return *inserted, true, nil
+}
+
+// CompactionDoc is the checkpoint payload recorded by a compacted event.
+type CompactionDoc struct {
+	Summary      string `json:"summary"`
+	Reason       string `json:"reason,omitempty"`
+	TailFrom     string `json:"tail_from"`
+	FoldedCount  int    `json:"folded_count"`
+	FoldedTokens int    `json:"folded_tokens"`
+}
+
+// AppendCompacted appends a compaction checkpoint via a compacted event
+// (the checkpoint message row + summary are a projection).
+func (s *Store) AppendCompacted(ctx context.Context, agentID string, doc CompactionDoc) (string, error) {
+	id := fmt.Sprintf("cmp_%d", time.Now().UnixNano())
+	tip, _ := s.AgentTip(ctx, agentID)
+	body, _ := json.Marshal(doc)
+	if _, err := s.AppendEventAndProject(ctx, agentID, EvCompacted, map[string]any{
+		"id": id, "prev_id": tip, "reason": doc.Reason, "tail_from": doc.TailFrom,
+		"folded_count": doc.FoldedCount, "folded_tokens": doc.FoldedTokens, "body": json.RawMessage(body),
+	}); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 // Messages returns the agent's current visible chain (oldest-first, up to
 // limit). Undone/forked-away rows are not reachable from the tip and are
 // therefore not returned.
@@ -347,9 +455,16 @@ func (s *Store) Messages(ctx context.Context, agentID string, limit int) ([]Mess
 	return s.Chain(ctx, agentID, tip, limit, "")
 }
 
+// SetPlan replaces the agent's todo list via a todo.set event (the plans table
+// is a projection). If the agent row does not exist (legacy/test callers that
+// write a plan for an unknown agent) it falls back to a direct write.
 func (s *Store) SetPlan(ctx context.Context, agentID string, plan json.RawMessage) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO plans(agent_id,plan) VALUES(?,?)
-		ON CONFLICT (agent_id) DO UPDATE SET plan=excluded.plan, updated_at=CURRENT_TIMESTAMP`, agentID, string(plan))
+	if _, err := s.GetAgent(ctx, agentID); err != nil {
+		_, werr := s.db.ExecContext(ctx, `INSERT INTO plans(agent_id,plan) VALUES(?,?)
+			ON CONFLICT (agent_id) DO UPDATE SET plan=excluded.plan, updated_at=CURRENT_TIMESTAMP`, agentID, string(plan))
+		return werr
+	}
+	_, err := s.AppendEventAndProject(ctx, agentID, EvTodoSet, map[string]any{"plan": string(plan)})
 	return err
 }
 

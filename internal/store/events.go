@@ -19,20 +19,39 @@ import (
 // crash between append and projection, or a crash mid-projection, is repaired
 // by re-projecting from projected_seq+1 (also at boot for every agent).
 //
-// Event types (minimal set):
+// Event types (the minimal durable set; ~13 events covering the subset of
+// opencode's 49 durable session events that this product actually has):
 //
-//	message.appended  {id, prev_id, role, content}   append a message node, advance tip
-//	tip.set           {tip_id}                       move the chain tip (undo/fork)
-//	report.added      {id, body}                     add a report row
-//	usage.added       {input, output}                accumulate token usage
+//	message.appended   {id, prev_id, role, content}   append a message node, advance tip
+//	tip.set            {tip_id}                       move the chain tip (undo/fork)
+//	report.added       {id, body}                     add a report row
+//	usage.added        {input, output}                accumulate token usage
+//	synthetic          {id, prev_id, text, content}   system-injected message (restart/reminders)
+//	execution.started  {run_id}                       turn started
+//	execution.ended    {run_id, reason, activity, error}  turn finished
+//	step.started       {step_id, message_id, run_id, step_index}  one model step began
+//	step.ended         {step_id, message_id, finish_reason, input, output}  step finished
+//	tool.called        {call_id, step_id, message_id, name, args}  tool call began
+//	tool.result        {call_id, step_id, message_id, name, content, status}  tool result
+//	compacted          {id, reason, tail_from, folded_count, folded_tokens, body}
+//	todo.set           {todos, plan}                  replace the todo list
 //
 // No LISTEN/NOTIFY, no triggers, no views, no RETURNING.
 
 const (
-	EvMessageAppended = "message.appended"
-	EvTipSet          = "tip.set"
-	EvReportAdded     = "report.added"
-	EvUsageAdded      = "usage.added"
+	EvMessageAppended  = "message.appended"
+	EvTipSet           = "tip.set"
+	EvReportAdded      = "report.added"
+	EvUsageAdded       = "usage.added"
+	EvSynthetic        = "synthetic"
+	EvExecutionStarted = "execution.started"
+	EvExecutionEnded   = "execution.ended"
+	EvStepStarted      = "step.started"
+	EvStepEnded        = "step.ended"
+	EvToolCalled       = "tool.called"
+	EvToolResult       = "tool.result"
+	EvCompacted        = "compacted"
+	EvTodoSet          = "todo.set"
 )
 
 // Event is one row of the append-only session event log.
@@ -292,6 +311,196 @@ func applyEventTx(ctx context.Context, tx *sql.Tx, agentID, typ, data string) er
 			agentID, p.Input, p.Output); err != nil {
 			return err
 		}
+	case EvSynthetic:
+		var p struct {
+			ID      string          `json:"id"`
+			PrevID  string          `json:"prev_id"`
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if p.ID == "" {
+			return errors.New("synthetic without id")
+		}
+		prev := p.PrevID
+		if prev == "" {
+			if err := tx.QueryRowContext(ctx, `SELECT tip_id FROM agents WHERE id=?`, agentID).Scan(&prev); err != nil {
+				return err
+			}
+		}
+		seq := int64(1)
+		if prev != "" {
+			var pseq int64
+			if err := tx.QueryRowContext(ctx, `SELECT seq FROM agent_messages WHERE id=?`, prev).Scan(&pseq); err != nil {
+				return fmt.Errorf("predecessor %s: %w", prev, err)
+			}
+			seq = pseq + 1
+		}
+		content := string(p.Content)
+		if content == "" {
+			content = "{}"
+		}
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO agent_messages(id, agent_id, seq, prev_id, role, content) VALUES(?,?,?,?,?,?)`,
+			p.ID, agentID, seq, prev, "system", content)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE agents SET tip_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, p.ID, agentID); err != nil {
+				return err
+			}
+		}
+	case EvExecutionStarted:
+		var p struct {
+			RunID string `json:"run_id"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_executions(agent_id, run_id, status) VALUES(?,?,?)
+			ON CONFLICT(agent_id, run_id) DO UPDATE SET status='running'`, agentID, p.RunID, "running"); err != nil {
+			return err
+		}
+	case EvExecutionEnded:
+		var p struct {
+			RunID    string `json:"run_id"`
+			Reason   string `json:"reason"`
+			Activity string `json:"activity"`
+			Error    string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_executions(agent_id, run_id, status, reason, error, ended_at)
+			VALUES(?,?,?,?,?,CURRENT_TIMESTAMP)
+			ON CONFLICT(agent_id, run_id) DO UPDATE SET status='ended', reason=excluded.reason, error=excluded.error, ended_at=CURRENT_TIMESTAMP`,
+			agentID, p.RunID, "ended", p.Reason, p.Error); err != nil {
+			return err
+		}
+		if p.Activity != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE agents SET activity=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, p.Activity, agentID); err != nil {
+				return err
+			}
+		}
+	case EvStepStarted:
+		var p struct {
+			StepID    string `json:"step_id"`
+			MessageID string `json:"message_id"`
+			RunID     string `json:"run_id"`
+			StepIndex int    `json:"step_index"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_steps(agent_id, step_id, message_id, run_id, step_index, status)
+			VALUES(?,?,?,?,?,?)
+			ON CONFLICT(agent_id, step_id) DO UPDATE SET message_id=excluded.message_id, status='running', updated_at=CURRENT_TIMESTAMP`,
+			agentID, p.StepID, p.MessageID, p.RunID, p.StepIndex, "running"); err != nil {
+			return err
+		}
+	case EvStepEnded:
+		var p struct {
+			StepID       string `json:"step_id"`
+			MessageID    string `json:"message_id"`
+			FinishReason string `json:"finish_reason"`
+			Input        int64  `json:"input"`
+			Output       int64  `json:"output"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_steps SET status='ended', finish_reason=?, input_tokens=?, output_tokens=?, updated_at=CURRENT_TIMESTAMP
+			WHERE agent_id=? AND step_id=?`, p.FinishReason, p.Input, p.Output, agentID, p.StepID); err != nil {
+			return err
+		}
+	case EvToolCalled:
+		var p struct {
+			CallID    string `json:"call_id"`
+			StepID    string `json:"step_id"`
+			MessageID string `json:"message_id"`
+			Name      string `json:"name"`
+			Args      string `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO agent_tool_calls(agent_id, call_id, step_id, message_id, name, args, status)
+			VALUES(?,?,?,?,?,?,?)
+			ON CONFLICT(agent_id, call_id) DO UPDATE SET name=excluded.name, args=excluded.args, status='called', updated_at=CURRENT_TIMESTAMP`,
+			agentID, p.CallID, p.StepID, p.MessageID, p.Name, p.Args, "called"); err != nil {
+			return err
+		}
+	case EvToolResult:
+		var p struct {
+			CallID    string `json:"call_id"`
+			StepID    string `json:"step_id"`
+			MessageID string `json:"message_id"`
+			Name      string `json:"name"`
+			Content   string `json:"content"`
+			Status    string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE agent_tool_calls SET status=?, content=?, updated_at=CURRENT_TIMESTAMP
+			WHERE agent_id=? AND call_id=?`, p.Status, p.Content, agentID, p.CallID); err != nil {
+			return err
+		}
+	case EvCompacted:
+		var p struct {
+			ID     string          `json:"id"`
+			Body   json.RawMessage `json:"body"`
+			PrevID string          `json:"prev_id"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if p.ID == "" {
+			return errors.New("compacted without id")
+		}
+		prev := p.PrevID
+		if prev == "" {
+			if err := tx.QueryRowContext(ctx, `SELECT tip_id FROM agents WHERE id=?`, agentID).Scan(&prev); err != nil {
+				return err
+			}
+		}
+		seq := int64(1)
+		if prev != "" {
+			var pseq int64
+			if err := tx.QueryRowContext(ctx, `SELECT seq FROM agent_messages WHERE id=?`, prev).Scan(&pseq); err != nil {
+				return fmt.Errorf("predecessor %s: %w", prev, err)
+			}
+			seq = pseq + 1
+		}
+		body := string(p.Body)
+		if body == "" {
+			body = "{}"
+		}
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO agent_messages(id, agent_id, seq, prev_id, role, content) VALUES(?,?,?,?,?,?)`,
+			p.ID, agentID, seq, prev, "compaction", body)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE agents SET tip_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, p.ID, agentID); err != nil {
+				return err
+			}
+		}
+	case EvTodoSet:
+		var p struct {
+			Plan string `json:"plan"`
+		}
+		if err := json.Unmarshal([]byte(data), &p); err != nil {
+			return err
+		}
+		if p.Plan == "" {
+			p.Plan = "{}"
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO plans(agent_id,plan) VALUES(?,?)
+			ON CONFLICT (agent_id) DO UPDATE SET plan=excluded.plan, updated_at=CURRENT_TIMESTAMP`, agentID, p.Plan); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unknown event type %q", typ)
 	}
@@ -347,7 +556,7 @@ func (s *Store) EventSeqForMessage(ctx context.Context, agentID, msgID string) (
 	if msgID == "" {
 		return 0, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT seq, data FROM agent_events WHERE agent_id=? AND type=? ORDER BY seq`, agentID, EvMessageAppended)
+	rows, err := s.db.QueryContext(ctx, `SELECT seq, data FROM agent_events WHERE agent_id=? AND type IN (?,?) ORDER BY seq`, agentID, EvMessageAppended, EvSynthetic)
 	if err != nil {
 		return 0, err
 	}

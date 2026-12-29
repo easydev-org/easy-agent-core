@@ -363,8 +363,10 @@ func (c *Core) compactWithBudgets(ctx context.Context, agentID, reason string, t
 	}
 	doc := summaryDoc{Summary: summary, Reason: reason, TailFrom: tailFrom,
 		FoldedCount: len(split.Folded), FoldedTokens: foldedTokens}
-	body, _ := json.Marshal(doc)
-	if _, err := c.db.AppendMessage(ctx, store.Message{AgentID: agentID, Role: CompactionRole, Content: body}); err != nil {
+	if _, err := c.db.AppendCompacted(ctx, agentID, store.CompactionDoc{
+		Summary: doc.Summary, Reason: doc.Reason, TailFrom: doc.TailFrom,
+		FoldedCount: doc.FoldedCount, FoldedTokens: doc.FoldedTokens,
+	}); err != nil {
 		return false, err
 	}
 	return true, nil

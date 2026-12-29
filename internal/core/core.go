@@ -245,7 +245,7 @@ func (c *Core) recoverOnBoot() {
 		if attempts > c.cfg.ResumeMaxAttempts {
 			// Budget exhausted: terminalize so it cannot crash-loop.
 			body, _ := json.Marshal(map[string]any{"content": "[execution was interrupted repeatedly and will not be resumed automatically]", "status": "blocked", "kind": "system"})
-			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: ca.AgentID, Role: "system", Content: body})
+			_, _, _ = c.db.AppendSynthetic(ctx, store.Message{AgentID: ca.AgentID, Role: "system", Content: body})
 			_ = c.db.ClearClaimForced(ctx, ca.AgentID)
 			_ = c.db.SetActivity(ctx, ca.AgentID, "idle")
 			slog.Warn("recover: resume budget exhausted", "agent", ca.AgentID, "attempts", attempts)
@@ -380,7 +380,9 @@ func (c *Core) runAgent(agentID string) {
 		}
 		tstart := time.Now()
 		runID := fmt.Sprintf("run_%d", time.Now().UnixNano())
-		c.emitEphemeral(agentID, "status", map[string]any{"type": "busy", "run_id": runID})
+		// Durable execution boundary: execution.started (projected to
+		// agent_executions and surfaced as a durable status:busy frame).
+		_, _ = c.db.AppendEventAndProject(ctx, agentID, store.EvExecutionStarted, map[string]any{"run_id": runID})
 		reason, err := c.turn(ctx, agent, items, runID)
 		if err != nil {
 			slog.Warn("turn failed", "agent", agentID, "err", err, "dur", time.Since(tstart))
@@ -390,25 +392,28 @@ func (c *Core) runAgent(agentID string) {
 		}
 		// Terminal tools are final-report and ask: they move the agent toward
 		// idle. Async/non-terminal ends (resource invoke, max-steps) stay working.
+		activity := "working"
 		if reason == endReport || reason == endAsk {
 			// Before going idle: in-flight invokes mean WAITING (no watcher, no
 			// idle nudges); otherwise run the idle gate (todo reminder first,
 			// then goal watcher asking for goal-check). A published nudge wakes
 			// the agent for another turn, so it stays working.
 			if n, _ := c.db.InFlightInvocations(context.Background(), agentID); n > 0 {
-				_ = c.db.SetActivity(context.Background(), agentID, "waiting")
+				activity = "waiting"
 			} else if act, _ := c.db.GetAgent(context.Background(), agentID); c.maybeIdleNudges(context.Background(), act) {
-				// nudge published: stays working
+				activity = "working" // nudge published: stays working
 			} else {
-				_ = c.db.SetActivity(context.Background(), agentID, "idle")
+				activity = "idle"
 			}
-		} else {
-			_ = c.db.SetActivity(context.Background(), agentID, "working")
 		}
-		// Publish idle BEFORE releasing the claim/lease so a next turn's busy
-		// cannot land first and close this live turn mid-flight.
-		c.emitEphemeral(agentID, "turn-complete", map[string]any{"reason": reason, "run_id": runID})
-		c.emitEphemeral(agentID, "status", map[string]any{"type": "idle", "run_id": runID})
+		// Durable execution boundary BEFORE the claim/lease is released, so a
+		// next turn's execution.started cannot land first and close this live
+		// turn mid-flight (the old status:idle ordering rule, now replayable).
+		endParams := map[string]any{"run_id": runID, "reason": reason, "activity": activity}
+		if err != nil {
+			endParams["error"] = err.Error()
+		}
+		_, _ = c.db.AppendEventAndProject(context.Background(), agentID, store.EvExecutionEnded, endParams)
 		for i := range items {
 			_ = items[i].Ack()
 		}

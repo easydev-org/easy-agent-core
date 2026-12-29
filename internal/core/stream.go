@@ -118,12 +118,43 @@ func eventToFrame(ev store.Event) (streamFrame, bool) {
 		p["message_id"] = p["id"]
 		p["streaming"] = false
 		return streamFrame{Event: "message-added", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvSynthetic:
+		p["message_id"] = p["id"]
+		p["role"] = "system"
+		p["streaming"] = false
+		return streamFrame{Event: "message-added", Params: p, Seq: ev.Seq, At: at}, true
 	case store.EvTipSet:
 		return streamFrame{Event: "chain-changed", Params: p, Seq: ev.Seq, At: at}, true
 	case store.EvReportAdded:
 		return streamFrame{Event: "report-added", Params: p, Seq: ev.Seq, At: at}, true
 	case store.EvUsageAdded:
 		return streamFrame{Event: "usage-updated", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvExecutionStarted:
+		return streamFrame{Event: "status", Params: map[string]any{"type": "busy", "run_id": p["run_id"], "event_seq": ev.Seq}, Seq: ev.Seq, At: at}, true
+	case store.EvExecutionEnded:
+		params := map[string]any{"type": "idle", "run_id": p["run_id"], "reason": p["reason"], "activity": p["activity"], "event_seq": ev.Seq}
+		if p["error"] != nil {
+			params["error"] = p["error"]
+		}
+		return streamFrame{Event: "status", Params: params, Seq: ev.Seq, At: at}, true
+	case store.EvStepStarted:
+		return streamFrame{Event: "start-step", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvStepEnded:
+		return streamFrame{Event: "finish-step", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvToolCalled:
+		p["toolCallId"] = p["call_id"]
+		p["toolName"] = p["name"]
+		p["input"] = p["args"]
+		return streamFrame{Event: "tool-call", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvToolResult:
+		p["toolCallId"] = p["call_id"]
+		p["toolName"] = p["name"]
+		p["output"] = map[string]any{"content": p["content"]}
+		return streamFrame{Event: "tool-result", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvCompacted:
+		return streamFrame{Event: "compacted", Params: p, Seq: ev.Seq, At: at}, true
+	case store.EvTodoSet:
+		return streamFrame{Event: "todo-updated", Params: p, Seq: ev.Seq, At: at}, true
 	default:
 		return streamFrame{}, false
 	}

@@ -189,7 +189,14 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 		if it.Source == "system" && it.Kind == "system" {
 			role = "system"
 		}
-		m, created, err := c.db.AppendMessageOnce(ctx, store.Message{ID: mid, AgentID: agent.ID, Role: role, Content: it.Body})
+		var m store.Message
+		var created bool
+		var err error
+		if role == "system" {
+			m, created, err = c.db.AppendSynthetic(ctx, store.Message{ID: mid, AgentID: agent.ID, Role: "system", Content: it.Body})
+		} else {
+			m, created, err = c.db.AppendMessageOnce(ctx, store.Message{ID: mid, AgentID: agent.ID, Role: role, Content: it.Body})
+		}
 		if err == nil && created {
 			history = append(history, llm.Message{Role: llm.RoleUser, Content: formatInboxMessage(it, m.ID)})
 		}
@@ -227,13 +234,15 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 		if step+1 >= reportWithin {
 			req.ToolChoice = "final-report"
 		}
+		// The step id IS the persisted assistant message id (one id per step, as
+		// in the legacy easyagent persistSink), so the live bubble and the
+		// durable message row agree.
 		stepID := fmt.Sprintf("step_%d_%d", time.Now().UnixNano(), step)
 		prevID, _ := c.db.AgentTip(ctx, agent.ID)
-		c.emitEphemeral(agent.ID, "message-added", map[string]any{
-			"message_id": stepID, "prev_id": prevID, "role": "assistant",
-			"streaming": true, "source": "", "run_id": runID,
+		_ = prevID
+		_, _ = c.db.AppendEventAndProject(ctx, agent.ID, store.EvStepStarted, map[string]any{
+			"step_id": stepID, "message_id": stepID, "run_id": runID, "step_index": step,
 		})
-		c.emitEphemeral(agent.ID, "start-step", map[string]any{"run_id": runID, "message_id": stepID})
 		// Context-budget compaction (legacy semantics):
 		//  1. PROACTIVE: before each model step, if the estimated context
 		//     (messages + system prompt + tool schemas) is at/above the
@@ -251,9 +260,6 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 				est := EstimateMessages(history) + EstimateTokens(req.System) + EstimateToolSchema(tools)
 				if est >= budget {
 					if ok, cerr := c.CompactSession(ctx, agent.ID, reason); cerr == nil && ok {
-						c.emitEphemeral(agent.ID, "compacted", map[string]any{
-							"reason": reason, "estimated_tokens": est, "run_id": runID,
-						})
 						if msgs, merr := c.db.Messages(ctx, agent.ID, 0); merr == nil {
 							history = rebuildChain(msgs)
 							req.Messages = history
@@ -294,11 +300,6 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 				case llm.EventToolCall:
 					if ev.ToolCall != nil {
 						calls = append(calls, *ev.ToolCall)
-						c.emitEphemeral(agent.ID, "tool-call", map[string]any{
-							"id": ev.ToolCall.ID, "toolCallId": ev.ToolCall.ID,
-							"toolName": ev.ToolCall.Name, "input": ev.ToolCall.Args,
-							"message_id": stepID, "run_id": runID,
-						})
 					}
 				case llm.EventToolInputStart:
 					if ev.ToolCall != nil {
@@ -326,11 +327,6 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 				case llm.EventFinishStep:
 					finishReason = ev.FinishReason
 					stepUsage = ev.Usage
-					params := map[string]any{"finishReason": finishReason, "message_id": stepID, "run_id": runID}
-					if stepUsage != nil {
-						params["usage"] = map[string]any{"inputTokens": stepUsage.InputTokens, "outputTokens": stepUsage.OutputTokens}
-					}
-					c.emitEphemeral(agent.ID, "finish-step", params)
 				case llm.EventError:
 					stepErr = ev.Err
 					if ev.Err != nil {
@@ -353,6 +349,18 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 			}
 			break
 		}
+		stepReason := finishReason
+		if stepErr != nil {
+			stepReason = "error"
+		}
+		var inTok, outTok int64
+		if stepUsage != nil {
+			inTok, outTok = stepUsage.InputTokens, stepUsage.OutputTokens
+		}
+		_, _ = c.db.AppendEventAndProject(ctx, agent.ID, store.EvStepEnded, map[string]any{
+			"step_id": stepID, "message_id": stepID, "finish_reason": stepReason,
+			"input": inTok, "output": outTok,
+		})
 		if stepErr != nil {
 			return endError, stepErr
 		}
@@ -372,7 +380,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 		// the report tool; end this turn so the message starts the next one.
 		if strings.EqualFold(finishReason, "stop") && len(calls) == 0 {
 			assistantBody, _ := json.Marshal(map[string]any{"text": text.String()})
-			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: assistantBody})
+			_, _ = c.db.AppendMessage(ctx, store.Message{ID: stepID, AgentID: agent.ID, Role: "assistant", Content: assistantBody})
 			body, _ := json.Marshal(map[string]any{"text": coreMsg(agent.Language, "stop.requires_report"), "i18n_key": "stop.requires_report", "lang": normalizeLang(agent.Language), "system": true})
 			_ = c.q.Publish(ctx, mq.Message{AgentID: agent.ID, Source: "system", Kind: "system", Body: body})
 			return endMax, nil
@@ -381,7 +389,7 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 		chk := checkStepLang(step, reportWithin, calls, text.String(), agent.Language)
 		if !chk.ok {
 			assistantBody, _ := json.Marshal(map[string]any{"text": text.String()})
-			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: assistantBody})
+			_, _ = c.db.AppendMessage(ctx, store.Message{ID: stepID, AgentID: agent.ID, Role: "assistant", Content: assistantBody})
 			history = append(history, llm.Message{Role: llm.RoleAssistant, Content: text.String()})
 			history = append(history, llm.Message{Role: llm.RoleUser, Content: chk.message})
 			if step+1 >= reportWithin {
@@ -394,23 +402,31 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 		history = append(history, llm.Message{Role: llm.RoleAssistant, Content: text.String(), ToolCalls: calls})
 		endReason := ""
 		var toolResults []llm.Message
+		// ONE assistant message per step carrying ALL tool calls (with the step id
+		// as the message id). Previously the loop appended a copy per call.
+		tcs := make([]map[string]any, 0, len(calls))
 		for _, tc := range calls {
-			// The invoke tool call and its synchronous tool result (ack or
-			// validation error) are persisted so the next turn — when the real
-			// async result arrives as a user message — sees the proper
-			// assistant(tool_call) → tool(result) pair in its context.
-			// Persist every assistant step (text + tool_calls) and every tool
-			// result on the chain, so the next turn (and a fork/undo) rebuilds
-			// the proper assistant(tool_call) → tool(result) structure.
-			ab, _ := json.Marshal(map[string]any{"text": text.String(), "tool_calls": []map[string]any{{"id": tc.ID, "name": tc.Name, "args": tc.Args}}})
-			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: ab})
+			tcs = append(tcs, map[string]any{"id": tc.ID, "name": tc.Name, "args": tc.Args})
+		}
+		ab, _ := json.Marshal(map[string]any{"text": text.String(), "tool_calls": tcs})
+		_, _ = c.db.AppendMessage(ctx, store.Message{ID: stepID, AgentID: agent.ID, Role: "assistant", Content: ab})
+		for _, tc := range calls {
+			// Durable tool.called event before execution; a crash between called
+			// and result leaves the call visible as unfinished in the event log.
+			_, _ = c.db.AppendEventAndProject(ctx, agent.ID, store.EvToolCalled, map[string]any{
+				"call_id": tc.ID, "step_id": stepID, "message_id": stepID, "name": tc.Name, "args": tc.Args,
+			})
 			result, out, img := c.runTool(ctx, agent.ID, tc)
-			c.emitEphemeral(agent.ID, "tool-result", map[string]any{
-				"toolCallId": tc.ID, "toolName": tc.Name, "input": tc.Args,
-				"output": map[string]any{"content": result}, "message_id": stepID, "run_id": runID,
+			status := "ok"
+			if strings.HasPrefix(result, "unknown tool ") || strings.Contains(result, " rejected:") || strings.Contains(result, " failed:") || strings.HasPrefix(result, "ask failed") {
+				status = "error"
+			}
+			_, _ = c.db.AppendEventAndProject(ctx, agent.ID, store.EvToolResult, map[string]any{
+				"call_id": tc.ID, "step_id": stepID, "message_id": stepID, "name": tc.Name,
+				"content": result, "status": status,
 			})
 			tb, _ := json.Marshal(map[string]any{"tool_call_id": tc.ID, "name": tc.Name, "content": result})
-			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "tool", Content: tb})
+			_, _ = c.db.AppendMessage(ctx, store.Message{ID: "tool_" + stepID + "_" + tc.ID, AgentID: agent.ID, Role: "tool", Content: tb})
 			tm := llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Name: tc.Name, Content: result}
 			if img != nil {
 				tm.Images = []llm.ImagePart{*img}

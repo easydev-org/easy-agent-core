@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/easydev-org/easy-agent-core/internal/mq"
+	"github.com/easydev-org/easy-agent-core/internal/store"
 )
 
 // recordingQueue is a minimal in-memory Queue: Fetch returns the scripted
@@ -156,21 +157,11 @@ func TestStreamProtocol(t *testing.T) {
 	if got[len(got)-1].Params["type"] != "idle" {
 		t.Fatalf("last frame should be status idle: %+v", got[len(got)-1])
 	}
-	// Ensure turn-complete precedes idle and both are ephemeral.
-	sawComplete := false
+	// status busy/idle are now durable projections of execution.started/ended.
 	for _, f := range got {
-		if f.Event == "turn-complete" {
-			sawComplete = true
-			if f.Seq != 0 {
-				t.Fatalf("turn-complete must be ephemeral: %+v", f)
-			}
+		if f.Event == "status" && f.Seq == 0 {
+			t.Fatalf("status is a durable projection (execution events) and must carry seq: %+v", f)
 		}
-		if f.Event == "status" && f.Seq != 0 {
-			t.Fatalf("status must be ephemeral: %+v", f)
-		}
-	}
-	if !sawComplete {
-		t.Fatalf("missing turn-complete: %v", frameEvents(got))
 	}
 	seen := map[string]int{}
 	var maxDurable int64
@@ -180,12 +171,12 @@ func TestStreamProtocol(t *testing.T) {
 			if f.Seq > maxDurable {
 				maxDurable = f.Seq
 			}
-			if f.Event == "text-delta" || f.Event == "reasoning-delta" || f.Event == "tool-call" || f.Event == "tool-result" {
-				t.Fatalf("delta/tool frame must be ephemeral (no seq): %+v", f)
+			if f.Event == "text-delta" || f.Event == "reasoning-delta" || f.Event == "tool-input-delta" {
+				t.Fatalf("delta frame must be ephemeral (no seq): %+v", f)
 			}
 		}
 	}
-	for _, name := range []string{"status", "start-step", "reasoning-delta", "text-delta", "tool-call", "tool-result", "finish-step", "message-added", "report-added", "usage-updated", "turn-complete"} {
+	for _, name := range []string{"status", "start-step", "reasoning-delta", "text-delta", "tool-call", "tool-result", "finish-step", "message-added", "report-added", "usage-updated"} {
 		if seen[name] == 0 {
 			t.Errorf("missing live frame %q; got %v", name, frameEvents(got))
 		}
@@ -202,6 +193,19 @@ func TestStreamProtocol(t *testing.T) {
 	}
 	if len(evs) < 3 {
 		t.Fatalf("expected durable events (user msg, assistant msg, tool msg, report, usage), got %d", len(evs))
+	}
+
+	// Durable projections of the new events are present with seq.
+	seqEvents := map[string]int{}
+	for _, f := range got {
+		if f.Seq > 0 {
+			seqEvents[f.Event]++
+		}
+	}
+	for _, name := range []string{"status", "start-step", "finish-step", "tool-call", "tool-result", "usage-updated", "report-added"} {
+		if seqEvents[name] == 0 {
+			t.Errorf("expected durable %q frame with seq, got %v", name, seqEvents)
+		}
 	}
 
 	// Reconnect with since=maxDurable-2: only durable events after the anchor
@@ -277,4 +281,100 @@ func frameEvents(fs []streamTestFrame) []string {
 		out = append(out, f.Event)
 	}
 	return out
+}
+
+// TestDurableEventsFullSet: one tool-using turn writes the full minimal durable
+// event set (execution, step, tool, message, report, usage, todo, synthetic,
+// compacted) and every projection table can be wiped and rebuilt from the log.
+func TestDurableEventsFullSet(t *testing.T) {
+	ctx := context.Background()
+	scripts := [][]string{
+		{v4TextDelta("working"), v4ToolCall("tc-todo", "todo", map[string]any{"action": "set", "todos": []any{map[string]any{"content": "do it", "status": "pending"}}}), v4Finish()},
+		{v4ToolCall("tc-report", "final-report", map[string]any{"content": "done", "status": "done"}), v4Finish()},
+	}
+	srv := fakeLLM(t, scripts)
+	defer srv.Close()
+	db := newTestStore(t)
+	_, _ = db.CreateAgent(ctx, "a1", "a1", "mock", "", true)
+	q := &recordingQueue{msgs: []mq.Message{{AgentID: "a1", Source: "user", Kind: "message", Body: json.RawMessage(`{"text":"go"}`)}}}
+	c := New(Config{LLMBaseURL: srv.URL, Model: "mock"}, db, q)
+	c.startEventListener()
+	// one synthetic message before the turn
+	if _, _, err := db.AppendSynthetic(ctx, store.Message{ID: "syn1", AgentID: "a1", Role: "system", Content: []byte(`{"text":"note","system":true}`)}); err != nil {
+		t.Fatal(err)
+	}
+	c.runAgent("a1")
+
+	evs, err := db.Events(ctx, "a1", 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for _, ev := range evs {
+		seen[ev.Type]++
+	}
+	for _, typ := range []string{
+		store.EvSynthetic, store.EvExecutionStarted, store.EvExecutionEnded,
+		store.EvStepStarted, store.EvStepEnded, store.EvToolCalled, store.EvToolResult,
+		store.EvMessageAppended, store.EvReportAdded, store.EvUsageAdded, store.EvTodoSet,
+	} {
+		if seen[typ] == 0 {
+			t.Errorf("missing durable event %q; got %v", typ, seen)
+		}
+	}
+	if seen[store.EvToolCalled] < 2 || seen[store.EvToolResult] < 2 {
+		t.Errorf("expected 2 tool called/result pairs, got called=%d result=%d", seen[store.EvToolCalled], seen[store.EvToolResult])
+	}
+	// One assistant message per step (no duplicate per tool call): the todo step
+	// has 1 tool call; the report step 1 tool call.
+	msgs, _ := db.Messages(ctx, "a1", 0)
+	stepMsgs := 0
+	for _, m := range msgs {
+		if strings.HasPrefix(m.ID, "step_") {
+			stepMsgs++
+		}
+	}
+	if stepMsgs != 2 {
+		t.Errorf("expected 2 step assistant messages (one per step), got %d", stepMsgs)
+	}
+	// no duplicate message ids in the chain
+	ids := map[string]bool{}
+	for _, m := range msgs {
+		if ids[m.ID] {
+			t.Errorf("duplicate message id %s", m.ID)
+		}
+		ids[m.ID] = true
+	}
+	// Projection tables: wipe them all and rebuild from the event log.
+	ev, pr, _ := db.EventCount(ctx, "a1")
+	if ev != pr {
+		t.Fatalf("event/projected seq mismatch: %d/%d", ev, pr)
+	}
+	_, _ = db.ExecForTest(ctx, `DELETE FROM agent_messages WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `DELETE FROM reports WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `DELETE FROM agent_usage WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `DELETE FROM plans WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `DELETE FROM agent_executions WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `DELETE FROM agent_steps WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `DELETE FROM agent_tool_calls WHERE agent_id='a1'`)
+	_, _ = db.ExecForTest(ctx, `UPDATE agents SET projected_seq=0, tip_id='' WHERE id='a1'`)
+	n, err := db.ProjectAllPending(ctx)
+	if err != nil || n != int(ev) {
+		t.Fatalf("reproject: n=%d err=%v", n, err)
+	}
+	msgs2, _ := db.Messages(ctx, "a1", 0)
+	if len(msgs2) != len(msgs) {
+		t.Fatalf("rebuilt messages %d != %d", len(msgs2), len(msgs))
+	}
+	var execN, stepN, toolN, planN int
+	_ = db.QueryRowForTest(ctx, `SELECT COUNT(*) FROM agent_executions WHERE agent_id='a1'`, &execN)
+	_ = db.QueryRowForTest(ctx, `SELECT COUNT(*) FROM agent_steps WHERE agent_id='a1'`, &stepN)
+	_ = db.QueryRowForTest(ctx, `SELECT COUNT(*) FROM agent_tool_calls WHERE agent_id='a1'`, &toolN)
+	_ = db.QueryRowForTest(ctx, `SELECT COUNT(*) FROM plans WHERE agent_id='a1'`, &planN)
+	if execN != 1 || stepN != 2 || toolN != 2 || planN != 1 {
+		t.Fatalf("rebuilt projections exec=%d step=%d tool=%d plan=%d", execN, stepN, toolN, planN)
+	}
+	if n, _ := db.ProjectAllPending(ctx); n != 0 {
+		t.Fatalf("second reproject applied %d", n)
+	}
 }
