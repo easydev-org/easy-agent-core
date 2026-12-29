@@ -197,15 +197,19 @@ func (b *arpBridge) handleResult(data []byte) {
 	if err != nil || !updated {
 		return // duplicate / already terminal
 	}
-	// Child resources (branch, PR) returned by a resource method: add them to
-	// the calling agent's account for that service automatically (provider
-	// creates/updates the account's resource list).
+	// Child resources (branch, PR, issue) returned by a resource method: add
+	// them to the calling agent's account for that service automatically
+	// (provider creates/updates the account's resource list).
 	if p.OK && len(p.Result) > 0 {
 		var res map[string]any
 		if json.Unmarshal(p.Result, &res) == nil {
-			for key, typ := range map[string]string{"branch_resource_id": "github.branch", "pr_resource_id": "github.pr"} {
+			for key, typ := range map[string]string{"branch_resource_id": "github.branch", "pr_resource_id": "github.pr", "issue_resource_id": "github.issue"} {
 				if rid, _ := res[key].(string); rid != "" {
-					_, _ = b.core.addAccountResource(ctx, inv.AgentID, inv.ServiceID, typ, rid, "developer", "", 0, "auto")
+					role := "developer"
+					if typ == "github.issue" {
+						role = "developer"
+					}
+					_, _ = b.core.addAccountResource(ctx, inv.AgentID, inv.ServiceID, typ, rid, role, "", 0, "auto")
 				}
 			}
 		}
