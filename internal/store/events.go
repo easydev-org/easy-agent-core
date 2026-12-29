@@ -43,6 +43,29 @@ type Event struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+// EventListener is notified after a durable event commits (live fan-out for
+// the streaming UI protocol). It must not block.
+type EventListener func(agentID string, ev Event)
+
+// SetEventListener installs the live notification callback for appended
+// durable events. The event log in the DB remains the source of truth; the
+// callback is only a hint that new events exist (a missed notification is
+// repaired by replaying from agent_events).
+func (s *Store) SetEventListener(fn EventListener) {
+	s.listenerMu.Lock()
+	s.listener = fn
+	s.listenerMu.Unlock()
+}
+
+func (s *Store) notifyEvent(agentID string, ev Event) {
+	s.listenerMu.RLock()
+	fn := s.listener
+	s.listenerMu.RUnlock()
+	if fn != nil {
+		fn(agentID, ev)
+	}
+}
+
 // AppendEvent appends one event to the agent's log (assigning the next seq in
 // the same transaction) WITHOUT projecting it. Callers normally use
 // AppendEventAndProject.
@@ -75,6 +98,7 @@ func (s *Store) AppendEvent(ctx context.Context, agentID, typ string, data any) 
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.notifyEvent(agentID, Event{AgentID: agentID, Seq: seq, Type: typ, Data: raw})
 	return seq, nil
 }
 
@@ -314,4 +338,32 @@ func (s *Store) EventCount(ctx context.Context, agentID string) (int64, int64, e
 		return 0, 0, ErrNotFound
 	}
 	return ev, pr, err
+}
+
+// EventSeqForMessage finds the event-log seq of the message.appended event that
+// created msgID (0 when not found). Used as the SSE resume fallback for a page
+// refresh that only holds a message id.
+func (s *Store) EventSeqForMessage(ctx context.Context, agentID, msgID string) (int64, error) {
+	if msgID == "" {
+		return 0, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT seq, data FROM agent_events WHERE agent_id=? AND type=? ORDER BY seq`, agentID, EvMessageAppended)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int64
+		var data string
+		if err := rows.Scan(&seq, &data); err != nil {
+			return 0, err
+		}
+		var p struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal([]byte(data), &p) == nil && p.ID == msgID {
+			return seq, nil
+		}
+	}
+	return 0, rows.Err()
 }

@@ -283,6 +283,17 @@ waiting for NATS timeouts or a shutdown hook:
   is idempotent (tracked by `agents.projected_seq`) and a boot sweep
   (`ProjectAllPending`) repairs a crash between append and projection or
   mid-projection. No triggers/views/LISTEN-NOTIFY.
+- **Streaming UI protocol (SSE)**: `GET /v1/agents/{id}/events` streams the
+  same two-layer contract as the legacy easyagent `WatchSession`: **durable**
+  frames are projections of `agent_events` (`message-added`, `chain-changed`,
+  `report-added`, `usage-updated`) carrying the event `seq`, replayed from the
+  log on reconnect (`?since=<seq>`, or `?since_msg=<message_id>` after a page
+  refresh); **ephemeral** frames (`status busy/idle`, `start-step`,
+  `text-delta`, `reasoning-delta`, `tool-call/input-*`, `tool-result`,
+  `finish-step`, `error`, `retry`, `compacted`, `turn-complete`) are live-only,
+  carry no `seq` and are never persisted — the finished step message is the
+  durable boundary. `status:idle` is emitted before the claim is released so a
+  next turn's `busy` cannot land first.
 - **Graceful shutdown**: SIGTERM/SIGINT → HTTP shutdown → stop runtime (claims
   kept, marked expired) → close NATS → close SQLite.
 - Inbox stream `MaxAge` widened to 30 days.

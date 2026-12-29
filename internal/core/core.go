@@ -51,6 +51,7 @@ type Core struct {
 	svc     map[string]arp.Manifest
 	arp     *arpBridge
 	files   *fileService
+	hub     *eventHub
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -77,7 +78,7 @@ func New(cfg Config, db *store.Store, q mq.Queue) *Core {
 		cfg.ReplicaID = fmt.Sprintf("%s-%d", h, os.Getpid())
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Core{cfg: cfg, db: db, q: q, running: map[string]bool{}, svc: map[string]arp.Manifest{}, ctx: ctx, cancel: cancel}
+	c := &Core{cfg: cfg, db: db, q: q, running: map[string]bool{}, svc: map[string]arp.Manifest{}, hub: newEventHub(), ctx: ctx, cancel: cancel}
 	if cfg.FilesDir != "" {
 		c.files = newFileService(db, cfg.FilesDir)
 	}
@@ -97,6 +98,7 @@ func (c *Core) Start() {
 	go c.scanLoop()
 	go c.loadServices()
 	go c.outboxLoop()
+	c.startEventListener()
 	go c.recoverOnBoot()
 }
 
@@ -377,7 +379,9 @@ func (c *Core) runAgent(agentID string) {
 			continue
 		}
 		tstart := time.Now()
-		reason, err := c.turn(ctx, agent, items)
+		runID := fmt.Sprintf("run_%d", time.Now().UnixNano())
+		c.emitEphemeral(agentID, "status", map[string]any{"type": "busy", "run_id": runID})
+		reason, err := c.turn(ctx, agent, items, runID)
 		if err != nil {
 			slog.Warn("turn failed", "agent", agentID, "err", err, "dur", time.Since(tstart))
 			reason = endError
@@ -401,6 +405,10 @@ func (c *Core) runAgent(agentID string) {
 		} else {
 			_ = c.db.SetActivity(context.Background(), agentID, "working")
 		}
+		// Publish idle BEFORE releasing the claim/lease so a next turn's busy
+		// cannot land first and close this live turn mid-flight.
+		c.emitEphemeral(agentID, "turn-complete", map[string]any{"reason": reason, "run_id": runID})
+		c.emitEphemeral(agentID, "status", map[string]any{"type": "idle", "run_id": runID})
 		for i := range items {
 			_ = items[i].Ack()
 		}

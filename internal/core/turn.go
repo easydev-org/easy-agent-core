@@ -170,7 +170,7 @@ func checkStepLang(step, reportWithin int, calls []llm.ToolCall, text, lang stri
 
 // turn runs model steps until report / ask / invoke / budget.
 // It returns the end reason (see end* constants).
-func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) (string, error) {
+func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, runID string) (string, error) {
 	msgs, err := c.db.Messages(ctx, agent.ID, 0)
 	if err != nil {
 		return endError, err
@@ -227,6 +227,13 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 		if step+1 >= reportWithin {
 			req.ToolChoice = "final-report"
 		}
+		stepID := fmt.Sprintf("step_%d_%d", time.Now().UnixNano(), step)
+		prevID, _ := c.db.AgentTip(ctx, agent.ID)
+		c.emitEphemeral(agent.ID, "message-added", map[string]any{
+			"message_id": stepID, "prev_id": prevID, "role": "assistant",
+			"streaming": true, "source": "", "run_id": runID,
+		})
+		c.emitEphemeral(agent.ID, "start-step", map[string]any{"run_id": runID, "message_id": stepID})
 		// Context-budget compaction (legacy semantics):
 		//  1. PROACTIVE: before each model step, if the estimated context
 		//     (messages + system prompt + tool schemas) is at/above the
@@ -244,6 +251,9 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 				est := EstimateMessages(history) + EstimateTokens(req.System) + EstimateToolSchema(tools)
 				if est >= budget {
 					if ok, cerr := c.CompactSession(ctx, agent.ID, reason); cerr == nil && ok {
+						c.emitEphemeral(agent.ID, "compacted", map[string]any{
+							"reason": reason, "estimated_tokens": est, "run_id": runID,
+						})
 						if msgs, merr := c.db.Messages(ctx, agent.ID, 0); merr == nil {
 							history = rebuildChain(msgs)
 							req.Messages = history
@@ -254,6 +264,10 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			}
 			stream, err := c.llm.RetryingStream(ctx, req, llm.RetryPolicy{MaxRetries: 2}, func(attempt int, delay time.Duration, err error) {
 				slog.Warn("llm retry", "agent", agent.ID, "attempt", attempt, "delay", delay, "err", err)
+				c.emitEphemeral(agent.ID, "retry", map[string]any{
+					"message_id": stepID, "attempt": attempt, "delay_ms": delay.Milliseconds(),
+					"reason": err.Error(), "run_id": runID,
+				})
 			})
 			if err != nil {
 				return endError, err
@@ -265,17 +279,65 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			stepUsage = nil
 			for ev := range stream {
 				switch ev.Type {
-				case llm.EventTextDelta, llm.EventReasoningDelta:
+				case llm.EventTextDelta:
 					text.WriteString(ev.Text)
+					// Ephemeral live-only delta: never written to the event log;
+					// the finished step message is the durable boundary.
+					c.emitEphemeral(agent.ID, "text-delta", map[string]any{
+						"id": stepID, "text": ev.Text, "message_id": stepID, "run_id": runID,
+					})
+				case llm.EventReasoningDelta:
+					text.WriteString(ev.Text)
+					c.emitEphemeral(agent.ID, "reasoning-delta", map[string]any{
+						"id": stepID, "text": ev.Text, "message_id": stepID, "run_id": runID,
+					})
 				case llm.EventToolCall:
 					if ev.ToolCall != nil {
 						calls = append(calls, *ev.ToolCall)
+						c.emitEphemeral(agent.ID, "tool-call", map[string]any{
+							"id": ev.ToolCall.ID, "toolCallId": ev.ToolCall.ID,
+							"toolName": ev.ToolCall.Name, "input": ev.ToolCall.Args,
+							"message_id": stepID, "run_id": runID,
+						})
 					}
+				case llm.EventToolInputStart:
+					if ev.ToolCall != nil {
+						c.emitEphemeral(agent.ID, "tool-input-start", map[string]any{
+							"id": ev.ToolCall.ID, "toolCallId": ev.ToolCall.ID,
+							"toolName": ev.ToolCall.Name, "message_id": stepID, "run_id": runID,
+						})
+					}
+				case llm.EventToolInputDelta:
+					id := ""
+					if ev.ToolCall != nil {
+						id = ev.ToolCall.ID
+					}
+					c.emitEphemeral(agent.ID, "tool-input-delta", map[string]any{
+						"id": id, "toolCallId": id, "delta": ev.Text, "message_id": stepID, "run_id": runID,
+					})
+				case llm.EventToolInputEnd:
+					id := ""
+					if ev.ToolCall != nil {
+						id = ev.ToolCall.ID
+					}
+					c.emitEphemeral(agent.ID, "tool-input-end", map[string]any{
+						"id": id, "toolCallId": id, "message_id": stepID, "run_id": runID,
+					})
 				case llm.EventFinishStep:
 					finishReason = ev.FinishReason
 					stepUsage = ev.Usage
+					params := map[string]any{"finishReason": finishReason, "message_id": stepID, "run_id": runID}
+					if stepUsage != nil {
+						params["usage"] = map[string]any{"inputTokens": stepUsage.InputTokens, "outputTokens": stepUsage.OutputTokens}
+					}
+					c.emitEphemeral(agent.ID, "finish-step", params)
 				case llm.EventError:
 					stepErr = ev.Err
+					if ev.Err != nil {
+						c.emitEphemeral(agent.ID, "error", map[string]any{
+							"error": ev.Err.Error(), "message": ev.Err.Error(), "message_id": stepID, "run_id": runID,
+						})
+					}
 				}
 			}
 			if stepErr != nil && !overflowRetried && llm.IsContextOverflowError(stepErr) {
@@ -343,6 +405,10 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message) 
 			ab, _ := json.Marshal(map[string]any{"text": text.String(), "tool_calls": []map[string]any{{"id": tc.ID, "name": tc.Name, "args": tc.Args}}})
 			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "assistant", Content: ab})
 			result, out, img := c.runTool(ctx, agent.ID, tc)
+			c.emitEphemeral(agent.ID, "tool-result", map[string]any{
+				"toolCallId": tc.ID, "toolName": tc.Name, "input": tc.Args,
+				"output": map[string]any{"content": result}, "message_id": stepID, "run_id": runID,
+			})
 			tb, _ := json.Marshal(map[string]any{"tool_call_id": tc.ID, "name": tc.Name, "content": result})
 			_, _ = c.db.AppendMessage(ctx, store.Message{AgentID: agent.ID, Role: "tool", Content: tb})
 			tm := llm.Message{Role: llm.RoleTool, ToolCallID: tc.ID, Name: tc.Name, Content: result}

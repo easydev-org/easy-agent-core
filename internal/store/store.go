@@ -9,12 +9,18 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db *sql.DB
+
+	listenerMu sync.RWMutex
+	listener   EventListener
+}
 
 // Open opens the SQLite database. dsn is a file path or a modernc sqlite DSN.
 func Open(ctx context.Context, dsn string) (*Store, error) {
