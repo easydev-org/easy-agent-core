@@ -98,7 +98,6 @@ Agent 本身只做三件事：**计划、汇报、访问资源（查看/申请/�
 - `Register`：资源服务身份、tenant、支持的 Resource Type 及接口声明（methods、参数/输出 schema、事件类型、能力标签）。
 - `ManifestUpdated`：接口或配额变更（增量）。
 - `Ack(call_id, accepted|rejected|duplicate)`：**调用已接收**，仅代表受理，不是结果。
-- `Progress(call_id, ...)`：可选进度（写入 invocation 日志并作为通知推给 UI）。
 - `Event(event_id, target_agent, payload)`：**资源主动发起的消息**（如“新 tag 发布”“PR 被评论”“任务完成”“资源状态变化”），可直接投递到某 Agent 的信箱。
 - `Result(call_id, payload)`：调用完成/失败。惯例上以「消息」形式进入调用方 Agent 信箱，由消息触发下一轮。
 - `SubscribeAck` / `SubscribeError`、`Heartbeat`、`Error`。
@@ -180,7 +179,7 @@ Agent 本身只做三件事：**计划、汇报、访问资源（查看/申请/�
 分两层：**传输层固定**，**能力层由资源服务自描述**。
 
 **A. 传输层（固定，protobuf / connect-go bidi）**
-- 定义 `ResourceLink` 服务与消息信封：`Register/ManifestUpdated/Ack/Reject/Progress/Result/Event/Heartbeat`（Resource→Core）和 `Invoke/Cancel/Tell/Subscribe/Unsubscribe/Ping`（Core→Resource），每个消息带 `link_id`、`seq`、`correlation_id(call_id/event_id)`、`tenant`、`trace_id`。
+- 定义 `ResourceLink` 服务与消息信封：`Register/ManifestUpdated/Ack/Reject/Result/Event/Heartbeat`（Resource→Core）和 `Invoke/Cancel/Tell/Subscribe/Unsubscribe/Ping`（Core→Resource），每个消息带 `link_id`、`seq`、`correlation_id(call_id/event_id)`、`tenant`、`trace_id`。
 - 核心侧做统一信封校验、去重、顺序与授权；资源服务用官方 Go SDK（或其它语言的等价 SDK）实现这些消息即可。
 
 **B. 能力层（资源清单，运行时自描述）**
@@ -415,7 +414,7 @@ location /files/ {
 
 **1. 协议与连接（ResourceLink 客户端）**
 - 封装 `ResourceLink` 双向流：连接 core、注册（`Register` 带 manifest）、断线重连（指数退避 + `resume_token`/`seq` 续传）、心跳（定时发 heartbeat，核心按过期剔除）。
-- 收发信封：`Invoke`（core→res）、`Ack/Reject`、`Progress`、`Result`、`Event`、`ManifestUpdated`、`Cancel`、`Tell`、`Subscribe/Unsubscribe`、`Ping`；SDK 负责去重（call_id/event_id）、并发分发、优雅关闭（drain in-flight）。
+- 收发信封：`Invoke`（core→res）、`Ack/Reject`、`Result`、`Event`、`ManifestUpdated`、`Cancel`、`Tell`、`Subscribe/Unsubscribe`、`Ping`；SDK 负责去重（call_id/event_id）、并发分发、优雅关闭（drain in-flight）。
 - 自动处理 `ManifestUpdated`（可注册回调通知业务方）和 `Cancel`（取消对应 ctx）。
 - 支持"嵌入式"入口：SDK 可直接 `sdk.ServeInProcess(handler)` 或挂到同一个 Go 进程的 mux 上（开发阶段），不必单独跑资源服务进程；同一份 handler 代码既可外置也可嵌入。
 
@@ -425,7 +424,7 @@ location /files/ {
 - 版本与兼容：`InterfaceVersion`、方法 `deprecated`、`api_changed` 时附带最新 schema；SDK 提供 schema hash/变更对比辅助。
 
 **3. Handler 与执行模型**
-- 方法注册：`r.Handle("method_id", func(ctx, Args) (Result, error))`；支持同步返回与异步任务（先 `Ack` 后 `Progress*` + `Result`；SDK 管理任务生命周期/取消/超时）。
+- 方法注册：`r.Handle("method_id", func(ctx, Args) (Result, error))`；支持同步返回与异步任务（先 `Ack` 后 `Event` 进度 + `Result`；SDK 管理任务生命周期/取消/超时）。
 - 中间件链：日志、trace_id、panic 恢复、超时、度量、请求限流。
 - 幂等：SDK 自动按 `idempotency_key` 去重（默认内存 LRU + 可选 Redis/NATS KV/DB 持久实现）；重复调用返回同一结果。
 - 调度与并发：每资源实例的并发控制、全局信号量、超时启动的 goroutine、优雅停止。
@@ -461,7 +460,7 @@ location /files/ {
 
 ### 3.14 修正：双向流是什么？资源服务只与 NATS + 文件服务交互
 
-**先把“双向流”说清楚**：它不是资源服务与 agent 之间的连接。它是一个**在 core 与资源服务之间**的长连接（gRPC/connect-go bidi 或 WebSocket 等），同一条 TCP/HTTP2 流上双方都能随时发消息（不是请求-响应一问一答）：core 往下发 `Invoke/Cancel/Tell/Subscribe`，资源服务往上报 `Register/Ack/Progress/Result/Event`。它替代的是“由 core 反向调资源服务”的需要。
+**先把“双向流”说清楚**：它不是资源服务与 agent 之间的连接。它是一个**在 core 与资源服务之间**的长连接（gRPC/connect-go bidi 或 WebSocket 等），同一条 TCP/HTTP2 流上双方都能随时发消息（不是请求-响应一问一答）：core 往下发 `Invoke/Cancel/Tell/Subscribe`，资源服务往上报 `Register/Ack/Result/Event`。它替代的是“由 core 反向调资源服务”的需要。
 
 **但更符合我们架构的结论是：连这也可以不要——资源服务只与 NATS（JetStream）和公开文件服务交互，永不直接与 agent 或 core 进程相连。**
 
@@ -477,7 +476,7 @@ location /files/ {
               └───────────────┘               └────────────┘
 ```
 
-- **NATS 承担全部消息**：资源服务订阅自己 service 的调用主题（如 `agent.res.<service_id>.invoke` 或按 service 的 JetStream stream），收到 `Invoke{call_id, resource_type, resource_id, method, args, caller, idempotency_key}` 后执行，发 `Ack/Progress` 可选、完成后发 `Result{call_id, ok, payload, error}`；主动事件发 `Event{resource_type, resource_id, event_type, payload, target_agents}`；manifest 在启动时 publish 到 `agent.res.<service_id>.manifest`（或 KV）。core 订阅这些主题，按 call_id 关联回 invocation，写入 agent 信箱（Streams 或 DB 摘要），再唤醒 agent。
+- **NATS 承担全部消息**：资源服务订阅自己 service 的调用主题（如 `agent.res.<service_id>.invoke` 或按 service 的 JetStream stream），收到 `Invoke{call_id, resource_type, resource_id, method, args, caller, idempotency_key}` 后执行，发 `Ack` 可选、进度/真正输出以 `Event` 投递、完成后发 `Result{call_id, ok, payload, error}`；主动事件发 `Event{resource_type, resource_id, event_type, payload, target_agents}`；manifest 在启动时 publish 到 `agent.res.<service_id>.manifest`（或 KV）。core 订阅这些主题，按 call_id 关联回 invocation，写入 agent 信箱（Streams 或 DB 摘要），再唤醒 agent。
 - **资源服务不直连 core HTTP、不直连 agent、不碰 agent DB、不持有任何 agent 地址**：它只知道自己 service_id 和 NATS 连接串、文件服务 URL。所有授权（`resource_grants`）、路由（哪个 agent 调了什么）、投递（结果进谁信箱）都由 core 在 NATS 消息收/发时裁决；资源服务发的 Event 由 core 校验目标 Agent 权限后再投递。
 - **订阅/寻址**：资源不需要“每 agent 一条连接”；一个资源服务一个 NATS 连接即可，多副本用 queue group（JetStream durable consumer / core NATS queue subscription）分摊调用，`call_id` 幂等保证重复投递安全。
 - **为什么比直连双向流更好**：
@@ -490,12 +489,12 @@ location /files/ {
 - **NATS 主题约定（草案）**：
   - `agent.res.<sid>.manifest`（core 订阅，资源启动/更新时 publish；或 JetStream KV `res-manifest.<sid>`）
   - `agent.res.<sid>.invoke`（资源订阅，core publish；payload 带 call_id 等）
-  - `agent.res.<sid>.ack` / `.progress`（资源 publish，core 订阅；progress 可选）
+  - `agent.res.<sid>.ack`（资源 publish，core 订阅）
   - `agent.res.<sid>.result`（资源 publish，core 订阅；带 call_id，失败带 error）
   - `agent.res.<sid>.event`（资源 publish，core 订阅；带 target_agents/event_type/payload）
   - `agent.res.<sid>.cancel`（core publish，资源订阅；可选）
   - 多副本资源用 JetStream durable consumer（一个 service 一个 stream，durable consumer 名字 `svc_<sid>`），`call_id` 幂等；invoke/result 用 JetStream 持久（不因资源瞬时离线丢调用），event/manifest 可用 core NATS 或 JetStream 小 stream。
-- **SDK 相应变化**：不再需要“ResourceLink 双向流客户端”，改为 NATS 消息适配器（订阅 invoke/cancel、发布 ack/progress/result/event/manifest）+ 可选的 HTTP 文件客户端 + 嵌入式 mode（core 仍在同进程时共用同一个 NATS）。`resource` 协议信封保持 proto/JSON 结构不变。
+- **SDK 相应变化**：不再需要“ResourceLink 双向流客户端”，改为 NATS 消息适配器（订阅 invoke/cancel、发布 ack/result/event/manifest）+ 可选的 HTTP 文件客户端 + 嵌入式 mode（core 仍在同进程时共用同一个 NATS）。`resource` 协议信封保持 proto/JSON 结构不变。
 
 **一句话**：双向流只是“让 core 和资源服务互相发消息”的管道；既然 NATS 已经是我们强制的消息系统，就**直接用 NATS 做这条管道**，资源服务只与 NATS（和公开文件服务）交互，永不直接连 agent/core。这比自建双向流更简单、更解耦，也天然多副本。
 
@@ -1054,4 +1053,4 @@ Agent 调 `resource(action=request, resource_type, resource_id?, reason, scope, 
 
 ### 3.16 详细协议文档
 
-完整的 Agent ↔ 资源服务协议（ARP v1：主题、信封、manifest、Invoke/Ack/Progress/Result/Cancel/Event、错误码、鉴权、时序、幂等与限制）见 [`docs/PROTOCOL.md`](./PROTOCOL.md)。
+完整的 Agent ↔ 资源服务协议（ARP v1：主题、信封、manifest、Invoke/Ack/Result/Cancel/Event、错误码、鉴权、时序、幂等与限制）见 [`docs/PROTOCOL.md`](./PROTOCOL.md)。

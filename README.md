@@ -275,6 +275,14 @@ waiting for NATS timeouts or a shutdown hook:
   terminal state and its pending result notification together; the outbox
   dispatcher (500ms, and on boot) publishes unsent rows and marks them sent —
   a crash between DB commit and NATS publish no longer loses the result.
+- **Invoke / tool.result semantics**: the `invoke` tool's `tool.result` is only a
+  verdict — success is just the ack (`accepted:true`), failure carries the error
+  reason (validation/forbidden/api_changed/timeout...). The real output of an
+  async resource call arrives later as a **resource-server event message**
+  (`Kind="event"`, `event_type` chosen by the provider, e.g. `result` or
+  `progress`), with built-in envelope fields (`service_id`, `event_id`,
+  `resource_type`, `resource_id`, `account_id`, `dedup_key`, `payload`). There
+  is no `progress` ARP envelope.
 - **Event log is the single source of truth**: `agent_events(agent_id, seq,
   type, data)` is an append-only log; `agent_messages` + `agents.tip_id`,
   `reports`, `agent_usage`, `plans`, `agent_executions`, `agent_steps` and
@@ -304,10 +312,6 @@ waiting for NATS timeouts or a shutdown hook:
   already-open page knows a new frontend build was dropped in and can reload.
   `/webui/index.html` is served `Cache-Control: no-cache`; Vite hashed assets
   are `immutable`. `/healthz` exposes `webui_build`.
-- **Tool progress**: the core consumes ARP `agent.res.*.progress` envelopes
-  (`core-progress` consumer) and forwards them to the owning agent as a
-  live-only ephemeral `tool-progress {call_id, name, percent, message,
-  metadata}` frame.
 - **Graceful shutdown**: SIGTERM/SIGINT → HTTP shutdown → stop runtime (claims
   kept, marked expired) → close NATS → close SQLite.
 - Inbox stream `MaxAge` widened to 30 days.

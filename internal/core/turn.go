@@ -417,10 +417,10 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 				"call_id": tc.ID, "step_id": stepID, "message_id": stepID, "name": tc.Name, "args": tc.Args,
 			})
 			result, out, img := c.runTool(ctx, agent.ID, tc)
-			status := "ok"
-			if strings.HasPrefix(result, "unknown tool ") || strings.Contains(result, " rejected:") || strings.Contains(result, " failed:") || strings.HasPrefix(result, "ask failed") {
-				status = "error"
-			}
+			// tool.result only says success/failure: failure carries the reason,
+			// success for invoke is just the ack (the real result arrives later
+			// as a resource server event message).
+			status := toolResultStatus(result)
 			_, _ = c.db.AppendEventAndProject(ctx, agent.ID, store.EvToolResult, map[string]any{
 				"call_id": tc.ID, "step_id": stepID, "message_id": stepID, "name": tc.Name,
 				"content": result, "status": status,
@@ -443,6 +443,33 @@ func (c *Core) turn(ctx context.Context, agent store.Agent, items []mq.Message, 
 		history = append(history, toolResults...)
 	}
 	return c.forceReport(ctx, agent.ID, coreMsg(agent.Language, "forced_report.reason"))
+}
+
+// toolResultStatus classifies one synchronous tool outcome as ok/error.
+// Failure carries a reason (text or JSON {ok:false,error}); success is either a
+// native tool's ack/result or the invoke tool's ack (accepted=true).
+func toolResultStatus(result string) string {
+	trimmed := strings.TrimSpace(result)
+	if strings.HasPrefix(trimmed, "{") {
+		var m map[string]any
+		if json.Unmarshal([]byte(trimmed), &m) == nil {
+			if okv, has := m["ok"].(bool); has && !okv {
+				return "error"
+			}
+			if e, has := m["error"]; has && e != nil {
+				return "error"
+			}
+			if acc, has := m["accepted"].(bool); has && !acc {
+				return "error"
+			}
+		}
+	}
+	for _, p := range []string{"unknown tool ", " rejected:", " failed:", "ask failed"} {
+		if strings.HasPrefix(result, p) || strings.Contains(result, p) {
+			return "error"
+		}
+	}
+	return "ok"
 }
 
 func onlyFinalReport(tools []llm.ToolDef) []llm.ToolDef {

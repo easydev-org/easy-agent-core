@@ -3,7 +3,7 @@ package arp
 import "encoding/json"
 
 // NewLocalServer creates a server that runs handlers without NATS (tests).
-// out receives every emitted envelope kind (ack/progress/result/event).
+// out receives every emitted envelope kind (ack/result/event).
 func NewLocalServer(svc *Service, opt Options, out func(kind string, env Envelope, payload any)) *Server {
 	s := NewServer(svc, opt)
 	s.local = true

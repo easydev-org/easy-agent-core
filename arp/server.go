@@ -276,7 +276,7 @@ func (m *memIdempotency) Put(key string, result json.RawMessage) {
 }
 
 // Server is the running ARP service: connects to NATS, publishes the manifest,
-// consumes invoke/cancel and emits ack/progress/result/event.
+// consumes invoke/cancel and emits ack/result/event.
 type Server struct {
 	svc   *Service
 	opt   Options
@@ -341,7 +341,7 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("arp: stream RES_INVOKE: %w", err)
 	}
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name: "RES_RESULT", Subjects: []string{"agent.res.*.ack", "agent.res.*.progress", "agent.res.*.result"},
+		Name: "RES_RESULT", Subjects: []string{"agent.res.*.ack", "agent.res.*.result"},
 		Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour,
 	}); err != nil {
 		return fmt.Errorf("arp: stream RES_RESULT: %w", err)
@@ -850,13 +850,6 @@ func (s *Server) publishEnvelope(kind string, env Envelope, payload any, dedup s
 	defer cancel()
 	_, err := s.js.PublishMsg(ctx, msg)
 	return err
-}
-
-// Progress publishes a progress update for the current call (called from a
-// handler goroutine via Ctx or explicitly).
-func (s *Server) Progress(callID, traceID string, p ProgressPayload) error {
-	env := Envelope{CallID: callID, TraceID: traceID}
-	return s.publish("progress", env, p)
 }
 
 // NotifyEvent publishes an Event to agent.res.<sid>.event. targetAccounts are

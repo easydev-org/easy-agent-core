@@ -253,7 +253,7 @@ func (c *Core) handleAgent(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, a)
 	case "events":
 		// SSE stream: durable events replayed from the log (since/since_msg)
-		// then live ephemeral frames (deltas, tool progress, status).
+		// then live ephemeral frames (deltas, status).
 		c.handleEvents(w, r, id)
 	case "messages":
 		msgs, err := c.db.Messages(ctx, id, 0)

@@ -40,7 +40,6 @@ const (
 	TypeInvoke   = "invoke"
 	TypeCancel   = "cancel"
 	TypeAck      = "ack"
-	TypeProgress = "progress"
 	TypeResult   = "result"
 	TypeEvent    = "event"
 )
@@ -151,13 +150,6 @@ type AckPayload struct {
 	Accepted  bool   `json:"accepted"`
 	Duplicate bool   `json:"duplicate,omitempty"`
 	Error     *Error `json:"error,omitempty"`
-}
-
-// ProgressPayload is the payload of a progress envelope.
-type ProgressPayload struct {
-	Percent int            `json:"percent,omitempty"`
-	Message string         `json:"message,omitempty"`
-	Extra   map[string]any `json:"extra,omitempty"`
 }
 
 // ResultPayload is the payload of a result envelope.

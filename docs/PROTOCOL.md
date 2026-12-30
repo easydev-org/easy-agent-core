@@ -12,7 +12,7 @@
 | 参与方 | 职责 |
 |---|---|
 | **core** | 唯一编排者：平台绑定（`agent_accounts`：`(agent, service) → account` 严格 1:1，账号/资源由 provider 权威维护，core 保留读缓存；无其他 grant 表）、把 Agent 的 `invoke` 转成 `Invoke`、路由到资源、关联 `call_id`、校验目标 Agent 权限、把 `Result/Event` 投入 Agent 信箱（`agent.inbox.<agent>`）、唤醒、写 agent 消息链 |
-| **资源服务（provider）** | 声明 manifest；订阅自己的 `invoke`/`cancel` 主题；按资源实例维护状态；执行方法；发布 `ack`/`progress`/`result`/`event`；执行资源侧 RBAC（`ctx.Caller` + `required_role`）；上传/下载文件走文件 API |
+| **资源服务（provider）** | 声明 manifest；订阅自己的 `invoke`/`cancel` 主题；按资源实例维护状态；执行方法；发布 `ack`/`result`/`event`；执行资源侧 RBAC（`ctx.Caller` + `required_role`）；上传/下载文件走文件 API |
 | **Agent** | 只通过 4 个原生工具与 core 交互（`todo`/`report`/`resource`/`invoke`/`ask`）；永远不直接与资源服务通信 |
 | **文件服务** | 公开、无鉴权；`file code` 即凭证；上传返回 `file code`，凭 code 下载；支持 HTTP Range |
 
@@ -37,7 +37,6 @@ Agent ──tool──▶ core ──NATS Invoke──▶ resource service ─�
 | `agent.res.<sid>.invoke` | core→provider | JetStream `RES_INVOKE`（durable consumer 名 `svc_<sid>`） | core → provider | 调用请求（每个 service 一个消费组，多副本分摊） |
 | `agent.res.<sid>.cancel` | core→provider | JetStream `RES_INVOKE`（同一 stream，不同 subject） | core → provider | 取消在途调用（可选） |
 | `agent.res.<sid>.ack` | provider→core | JetStream `RES_RESULT` | provider → core | 受理确认（accepted/rejected） |
-| `agent.res.<sid>.progress` | provider→core | JetStream `RES_RESULT` | provider → core | 进度（可选、可丢弃） |
 | `agent.res.<sid>.result` | provider→core | JetStream `RES_RESULT`（durable consumer 名 `core`） | provider → core | 最终结果（成功或结构化错误） |
 | `agent.res.<sid>.event` | provider→core | JetStream `RES_EVENT` | provider → core | 资源主动发事件/给指定 Agent 发消息 |
 | `agent.inbox.<agent_id>` | core→agent runtime | JetStream `AGENT_INBOX`（durable consumer 名 `turn_<agent_id>`） | core → agent 的 turn | Agent 信箱（用户消息、资源结果、事件、watcher、系统通知） |
@@ -52,11 +51,11 @@ Agent ──tool──▶ core ──NATS Invoke──▶ resource service ─�
 
 - **不存在的 `<sid>` 调用**：core 在发布前就用 manifest 缓存校验；未知 `(resource_type, method)` 直接本地失败（`not_found`/`api_changed`），不发布 `Invoke`。
 - **多副本**：provider 多副本共享同一 durable consumer（queue group），JetStream 每条 Invoke 只投给一个副本；等待期间 `AckWait` 2m、`MaxDeliver=-1`（靠 `call_id` 幂等 + 超时终止）。
-- **Stream 配置**：`RES_INVOKE`：`Subjects=["agent.res.*.invoke","agent.res.*.cancel"]`、`FileStorage`、`MaxAge=1h`、`MaxMsgs=1e6`；`RES_RESULT`：`Subjects=["agent.res.*.ack","agent.res.*.progress","agent.res.*.result"]`、`MaxAge=24h`；`RES_EVENT`：`MaxAge=24h`；`AGENT_INBOX`：`Subjects=["agent.inbox.*"]`、`MaxAge=24h`；`RES_MANIFEST`：`MaxAge=30d`（或 KV `res-manifests` TTL 无限，靠 provider 更新）。
+- **Stream 配置**：`RES_INVOKE`：`Subjects=["agent.res.*.invoke","agent.res.*.cancel"]`、`FileStorage`、`MaxAge=1h`、`MaxMsgs=1e6`；`RES_RESULT`：`Subjects=["agent.res.*.ack","agent.res.*.result"]`、`MaxAge=24h`；`RES_EVENT`：`MaxAge=24h`；`AGENT_INBOX`：`Subjects=["agent.inbox.*"]`、`MaxAge=24h`；`RES_MANIFEST`：`MaxAge=30d`（或 KV `res-manifests` TTL 无限，靠 provider 更新）。
 
 ### 2.2 NATS 账号权限（隔离/防伪造）
 
-- provider 账号：只能 `publish` `agent.res.<sid>.{manifest,ack,progress,result,event}`；只能 `subscribe` `agent.res.<sid>.{invoke,cancel}`；不能发布 `agent.inbox.*`、`agent.wake.*`、`agent.events.*`、其他 `<sid>` 的主题。
+- provider 账号：只能 `publish` `agent.res.<sid>.{manifest,ack,result,event}`；只能 `subscribe` `agent.res.<sid>.{invoke,cancel}`；不能发布 `agent.inbox.*`、`agent.wake.*`、`agent.events.*`、其他 `<sid>` 的主题。
 - core 账号：订阅全部 `agent.res.*` 的结果/事件/manifest，发布全部 `agent.res.*.invoke/cancel` 与 `agent.inbox.*`/`agent.wake.*`/`agent.events.*`。
 - 这样 `caller` 字段只能由 core 注入，provider 无法伪造其他 Agent 身份；事件携带 `account_id`，core 按 `agent_accounts` 映射到 agent 后才投递（`target_agents` 已废弃、被忽略）。
 
@@ -69,11 +68,11 @@ Agent ──tool──▶ core ──NATS Invoke──▶ resource service ─�
 ```jsonc
 {
   "protocol": "arp/1",              // 必填
-  "type": "invoke|ack|progress|result|event|manifest|cancel", // 必填，与主题后缀一致
+  "type": "invoke|ack|result|event|manifest|cancel", // 必填，与主题后缀一致
   "msg_id": "uuid",                  // 必填，消息唯一 id（幂等去重）
   "ts": "2026-12-24T09:00:00Z",      // 必填，RFC3339
   "service_id": "workspace-res",     // 必填（resource 方向）；core 方向可省略
-  "call_id": "call_01J...",          // invoke/ack/progress/result/cancel 必填；关联一次调用
+  "call_id": "call_01J...",          // invoke/ack/result/cancel 必填；关联一次调用
   "event_id": "uuid",                // event 必填
   "trace_id": "…",                   // 可选，贯穿日志
   "caller": {                        // 仅 core → provider 的 invoke 内由 core 写入（不含任何 agent 身份）
@@ -201,7 +200,6 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 |---|---|---|---|
 | **Invoke** | core → provider | Agent 调 `invoke`，core 校验 manifest+grant 后发出 | 一次调用的请求：带着 `call_id`、目标资源/方法、参数、`idempotency_key`、deadline、caller。所有后续消息都靠 `call_id` 关联 |
 | **Ack** | provider → core | provider 收到 Invoke 后表示“我接了这个活”（可选） | 区分“调用已受理”与“调用已完成”：长任务时先 Ack，让 core/UI 知道请求没丢、不是没人管；`accepted=false` 表示拒收（带 error，直接收口） |
-| **Progress** | provider → core | 长任务执行中的阶段/百分比更新（可选） | 只给 UI 显示进度；丢了不影响结果，永远不是终态 |
 | **Result** | provider → core | 调用真正结束（成功或失败），**必发** | 唯一终态：core 用 `ok/result/error` 更新 invocations、写 Agent 信箱并唤醒下一轮；一个 `call_id` 只认第一次 Result |
 | **Cancel** | core → provider | Agent 被 offline/取消、资源被撤回、超时 | 通知 provider 停止在途工作，释放 VM/浏览器等会话；provider 应尽快回 `Result{cancelled}` |
 | **Event** | provider → core | 资源侧主动变化（新 tag、PR 评论、群消息、角色变更） | 无需 Agent 先调用就能给某些 Agent 发消息：core 校验目标 grant 后投进各自 inbox 并唤醒 |
@@ -218,9 +216,9 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 | **internal** | provider | 未分类的内部错误（panic 恢复后的兜底） | 保留诊断信息，避免进程崩掉或消息无响应 |
 | **unsupported** | provider/core | 未知 `type`、未知 `(resource_type, method)`、未知事件 | 向前兼容：新版本加了字段/类型，旧端不能崩，返回这个让对端知道 |
 
-**一句话理解**：`Invoke` 发起、`Ack` 接单、`Progress` 报进度、`Result` 交货、`Cancel` 撤单、`Event` 主动推送；`forbidden/withdrawn/not_found/invalid_args/api_changed/conflict/rate_limited/unavailable/timeout/cancelled/internal/unsupported` 是交货失败时对原因的分类，让 Agent 能决定“申请权限 / 查新接口 / 改参数 / 等一会 / 放弃”。
+**一句话理解**：`Invoke` 发起、`Ack` 接单、`Result` 交货（成功/失败；成功对 invoke 工具只是 ack 语义，真正的输出与进度作为 `Event` 投递给 Agent）、`Cancel` 撤单、`Event` 主动推送；`forbidden/withdrawn/not_found/invalid_args/api_changed/conflict/rate_limited/unavailable/timeout/cancelled/internal/unsupported` 是交货失败时对原因的分类，让 Agent 能决定“申请权限 / 查新接口 / 改参数 / 等一会 / 放弃”。
 
-## 5. Invoke / Ack / Progress / Result
+## 5. Invoke / Ack / Result
 
 ### 5.1 Invoke（core → provider）
 
@@ -265,15 +263,9 @@ provider 启动（及接口/维度变化时）向 `agent.res.<sid>.manifest` 发
 - 已处理过同一 `idempotency_key` 时：`accepted=true, duplicate=true`，并且应重发（或 core 保留的）同一结果，避免调用方永远等待。
 - Ack 可选（provider 可以直接跳过 Ack 直接发 Result）；core 把 `ack` 当状态更新用。
 
-### 5.3 Progress（provider → core，可选）
+### 5.3 Result 与进度/真正结果
 
-```jsonc
-{ "protocol": "arp/1", "type": "progress", "msg_id": "uuid", "ts": "…",
-  "service_id": "workspace-res", "call_id": "call_01JABC…",
-  "payload": { "percent": 40, "message": "building…", "extra": {} } }
-```
-
-仅作 UI 展示/日志，绝不作为终态；允许丢失。
+进度与调用的真正输出统一作为 **Event** 投递给 Agent（见第 6 节）：provider 在 `Result` 之外调用 `NotifyEvent`（`event_type` 自定义，如 `progress`、`exec_output`），core 以 `Kind="event"` 消息写入 Agent 链并唤醒。`Result` 本身对 invoke 工具只表达成功/失败：成功=ack（accepted），失败带 error 原因。
 
 ### 5.4 Result（provider → core，最终结果，必填）
 
@@ -530,11 +522,11 @@ core: 收 Result → 更新 invocations(done/failed) → 写 agent.inbox → wak
 Agent turn: 读 inbox 消息 → 模型继续（report 或再次调用）
 ```
 
-### 9.2 长任务 + Progress
+### 9.2 长任务 + Event 进度
 
 ```
-Invoke → Ack{accepted} → Progress{...}×N → Result{ok}  （或无 Progress 直接 Result）
-core 对每个 call_id 只接受第一个终态 Result；后续重复丢弃。
+Invoke → Ack{accepted} → Event(progress){...}×N → Event(result){...}  （或无进度直接结果事件）
+core 对每个 call_id 只接受第一个终态 Result；进度/真正结果作为 Event 消息进入 Agent 链。
 ```
 
 ### 9.3 失败/超时/cancel

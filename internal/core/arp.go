@@ -36,7 +36,7 @@ func (c *Core) startARP(ctx context.Context) error {
 	// Ensure streams (idempotent, same definitions as the SDK).
 	for _, cfg := range []jetstream.StreamConfig{
 		{Name: "RES_INVOKE", Subjects: []string{"agent.res.*.invoke", "agent.res.*.cancel"}, Storage: jetstream.FileStorage, MaxAge: time.Hour},
-		{Name: "RES_RESULT", Subjects: []string{"agent.res.*.ack", "agent.res.*.progress", "agent.res.*.result"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
+		{Name: "RES_RESULT", Subjects: []string{"agent.res.*.ack", "agent.res.*.result"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
 		{Name: "RES_MANIFEST", Subjects: []string{"agent.res.*.manifest"}, Storage: jetstream.FileStorage, MaxAge: 30 * 24 * time.Hour},
 		{Name: "RES_PROVISION", Subjects: []string{"agent.res.*.provision", "agent.res.*.deprovision"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
 		{Name: "RES_PROVISION_RESULT", Subjects: []string{"agent.res.*.provision_result"}, Storage: jetstream.FileStorage, MaxAge: 24 * time.Hour},
@@ -48,7 +48,7 @@ func (c *Core) startARP(ctx context.Context) error {
 	}
 	b := &arpBridge{core: c, nc: nc, js: js, seen: map[string]bool{}, verdict: map[string]chan arp.ResultPayload{}}
 	c.arp = b
-	// Durable consumer for all results (ack/progress/result).
+	// Durable consumer for results (ack/result).
 	cons, err := js.CreateOrUpdateConsumer(ctx, "RES_RESULT", jetstream.ConsumerConfig{
 		Durable: "core-results", FilterSubject: "agent.res.*.result", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
 		DeliverPolicy: jetstream.DeliverNewPolicy,
@@ -71,19 +71,6 @@ func (c *Core) startARP(ctx context.Context) error {
 	}
 	if _, err := ackCons.Consume(func(m jetstream.Msg) {
 		b.handleAck(m.Data())
-		_ = m.Ack()
-	}); err != nil {
-		return err
-	}
-	progCons, err := js.CreateOrUpdateConsumer(ctx, "RES_RESULT", jetstream.ConsumerConfig{
-		Durable: "core-progress", FilterSubject: "agent.res.*.progress", AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second,
-		DeliverPolicy: jetstream.DeliverNewPolicy,
-	})
-	if err != nil {
-		return err
-	}
-	if _, err := progCons.Consume(func(m jetstream.Msg) {
-		b.handleProgress(m.Data())
 		_ = m.Ack()
 	}); err != nil {
 		return err
@@ -192,6 +179,13 @@ func (b *arpBridge) handleResult(data []byte) {
 		_, _ = b.core.db.FinishInvocation(ctx, env.CallID, "failed", nil, errJSON)
 		return
 	}
+	// A provider may skip Ack and return a successful Result directly: release
+	// the waiting invoke tool with the ack semantics, then still deliver the
+	// real result as a resource event message below.
+	if p.OK {
+		b.deliverVerdict(env.CallID, arp.ResultPayload{OK: true,
+			Result: json.RawMessage(`{"accepted":true,"call_id":"` + env.CallID + `","note":"invoke completed by resource service; the result arrives as a resource event message"}`)})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	inv, err := b.core.db.GetInvocation(ctx, env.CallID)
@@ -206,16 +200,20 @@ func (b *arpBridge) handleResult(data []byte) {
 	if p.Error != nil {
 		errJSON, _ = json.Marshal(p.Error)
 	}
-	// Finish the invocation and record its pending notification in the
-	// transactional outbox atomically: a crash after this commit still delivers
-	// the result on the next boot (the outbox dispatcher publishes unsent rows).
+	// The real result of an async resource call is delivered as a RESOURCE
+	// EVENT (same envelope/shape as NotifyEvent events, with built-in fields):
+	// the invoke tool's own tool.result is only ack/error, so everything after
+	// the ack — progress, completion, the actual output — arrives as an event
+	// message in the agent's chain.
 	body, _ := json.Marshal(map[string]any{
-		"call_id": env.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
-		"method": inv.Method, "ok": p.OK, "result": rawOrNil(p.Result), "error": p.Error, "role": p.Role,
+		"event_type": "result", "call_id": env.CallID, "ok": p.OK,
+		"resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+		"method": inv.Method, "service_id": inv.ServiceID,
+		"result": rawOrNil(p.Result), "error": p.Error, "role": p.Role,
 	})
 	obID := store.OutboxResultID(env.CallID)
 	updated, err := b.core.db.FinishInvocationAndOutbox(ctx, env.CallID, status, p.Result, errJSON, store.OutboxItem{
-		ID: obID, AgentID: inv.AgentID, Source: "resource", Kind: "result", Body: string(body),
+		ID: obID, AgentID: inv.AgentID, Source: "resource", Kind: "event", Body: string(body),
 		CallID: env.CallID, DedupKey: obID,
 	})
 	if err != nil || !updated {
@@ -238,7 +236,7 @@ func (b *arpBridge) handleResult(data []byte) {
 		b.core.noteAPIChanged(inv.ServiceID)
 	}
 	// Publish immediately (low latency); if it fails the outbox loop retries.
-	if err := b.core.q.Publish(ctx, mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
+	if err := b.core.q.Publish(ctx, mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "event",
 		Body: body, CallID: env.CallID, DedupKey: obID}); err == nil {
 		_ = b.core.db.MarkOutboxSent(ctx, obID)
 	}
@@ -251,42 +249,6 @@ func rawOrNil(r json.RawMessage) any {
 	var v any
 	_ = json.Unmarshal(r, &v)
 	return v
-}
-
-// handleProgress forwards a resource service's in-flight progress envelope to
-// the agent that owns the invocation, as a live-only (ephemeral) tool-progress
-// frame. It is display-only: the final result still arrives through the
-// durable tool.result event / result message.
-func (b *arpBridge) handleProgress(data []byte) {
-	var env arp.Envelope
-	if json.Unmarshal(data, &env) != nil || env.Type != arp.TypeProgress || env.CallID == "" {
-		return
-	}
-	var p arp.ProgressPayload
-	if json.Unmarshal(env.Payload, &p) != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	inv, err := b.core.db.GetInvocation(ctx, env.CallID)
-	if err != nil || inv.AgentID == "" {
-		return
-	}
-	params := map[string]any{
-		"call_id": env.CallID, "toolCallId": env.CallID,
-		"name": inv.Method, "method": inv.Method,
-		"resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
-	}
-	if p.Percent != 0 {
-		params["percent"] = p.Percent
-	}
-	if p.Message != "" {
-		params["message"] = p.Message
-	}
-	if len(p.Extra) > 0 {
-		params["metadata"] = p.Extra
-	}
-	b.core.emitEphemeral(inv.AgentID, "tool-progress", params)
 }
 
 func (b *arpBridge) handleEvent(data []byte) {
@@ -361,8 +323,11 @@ func (b *arpBridge) handleEvent(data []byte) {
 		}
 	}
 	for _, agentID := range agents {
-		body, _ := json.Marshal(map[string]any{"event_type": p.EventType, "resource_type": p.ResourceType,
-			"resource_id": p.ResourceID, "payload": rawOrNil(p.Payload)})
+		body, _ := json.Marshal(map[string]any{
+			"event_type": p.EventType, "resource_type": p.ResourceType, "resource_id": p.ResourceID,
+			"service_id": svcID, "event_id": env.EventID, "account_id": p.AccountID,
+			"dedup_key": p.DedupKey, "payload": rawOrNil(p.Payload),
+		})
 		_ = b.core.q.Publish(ctx, mq.Message{AgentID: agentID, Source: "resource", Kind: "event", Body: body})
 	}
 }
@@ -474,17 +439,21 @@ var _ = strings.TrimSpace
 
 func (c *Core) failInvocation(inv store.Invocation, msg string) error {
 	errJSON, _ := json.Marshal(arp.Error{Code: arp.ErrUnavailable, Message: msg})
-	body, _ := json.Marshal(map[string]any{"call_id": inv.CallID, "resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
-		"method": inv.Method, "ok": false, "error": map[string]any{"code": arp.ErrUnavailable, "message": msg}})
+	body, _ := json.Marshal(map[string]any{
+		"event_type": "result", "call_id": inv.CallID, "ok": false,
+		"resource_type": inv.ResourceType, "resource_id": inv.ResourceID,
+		"method": inv.Method, "service_id": inv.ServiceID,
+		"error": map[string]any{"code": arp.ErrUnavailable, "message": msg},
+	})
 	obID := store.OutboxResultID(inv.CallID)
 	ok, _ := c.db.FinishInvocationAndOutbox(context.Background(), inv.CallID, "failed", nil, errJSON, store.OutboxItem{
-		ID: obID, AgentID: inv.AgentID, Source: "resource", Kind: "result", Body: string(body),
+		ID: obID, AgentID: inv.AgentID, Source: "resource", Kind: "event", Body: string(body),
 		CallID: inv.CallID, DedupKey: obID,
 	})
 	if !ok {
 		return nil
 	}
-	if err := c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "result",
+	if err := c.q.Publish(context.Background(), mq.Message{AgentID: inv.AgentID, Source: "resource", Kind: "event",
 		Body: body, CallID: inv.CallID, DedupKey: obID}); err == nil {
 		_ = c.db.MarkOutboxSent(context.Background(), obID)
 	}

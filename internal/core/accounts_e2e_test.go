@@ -250,7 +250,7 @@ func TestEndToEndAccountInvokeFlow(t *testing.T) {
 			items, _ := q.Fetch(ctx, "a2", 5, 200*time.Millisecond)
 			for _, it := range items {
 				_ = it.Ack()
-				if it.Kind == "event" {
+				if it.Kind == "event" && strings.Contains(string(it.Body), "state_changed") {
 					got <- string(it.Body)
 					return
 				}
@@ -275,7 +275,7 @@ func TestEndToEndAccountInvokeFlow(t *testing.T) {
 	// a1 (no longer holding ws-1) must NOT get the event
 	if items, _ := q.Fetch(ctx, "a1", 5, 500*time.Millisecond); len(items) > 0 {
 		for _, it := range items {
-			if it.Kind == "event" {
+			if it.Kind == "event" && strings.Contains(string(it.Body), "state_changed") {
 				t.Fatalf("a1 received event it no longer holds: %s", it.Body)
 			}
 			_ = it.Ack()

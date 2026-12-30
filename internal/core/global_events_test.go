@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/easydev-org/easy-agent-core/arp"
 	"github.com/easydev-org/easy-agent-core/internal/store"
 )
 
@@ -124,35 +124,59 @@ func TestGlobalEventsAndWebUIUpdate(t *testing.T) {
 	}
 }
 
-// TestToolProgressFrame: an ARP progress envelope for an invocation is
-// forwarded to the owning agent's stream as an ephemeral tool-progress frame.
-func TestToolProgressFrame(t *testing.T) {
+// TestInvokeResultIsAckAndResultArrivesAsEvent: the invoke tool's own
+// tool.result is only the ack (success) or the error reason; the real output
+// of an async resource call arrives as a resource-server event message
+// (Kind="event", event_type="result") with the built-in envelope fields.
+func TestInvokeResultIsAckAndResultArrivesAsEvent(t *testing.T) {
 	ctx := context.Background()
 	db := newTestStore(t)
 	_, _ = db.CreateAgent(ctx, "a1", "a1", "m", "", true)
-	c := New(Config{}, db, &recordingQueue{})
-	if err := db.CreateInvocation(ctx, storeInvocation("call-1", "a1")); err != nil {
+	q := &recordingQueue{}
+	c := New(Config{}, db, q)
+	if err := db.CreateInvocation(ctx, store.Invocation{CallID: "call-9", AgentID: "a1", ServiceID: "workspace-res",
+		ResourceType: "workspace", ResourceID: "ws-1", Method: "exec", Args: []byte(`{}`), Status: "accepted"}); err != nil {
 		t.Fatal(err)
 	}
-	ch, cancel := c.hub.subscribe("a1")
-	defer cancel()
-	env := fmt.Sprintf(`{"type":"progress","call_id":"call-1","service_id":"workspace-res","payload":{"percent":42,"message":"halfway"}}`)
-	c.arp = &arpBridge{core: c}
-	c.arp.handleProgress([]byte(env))
+	c.arp = &arpBridge{core: c, verdict: map[string]chan arp.ResultPayload{}}
+	// Provider returns a successful Result without Ack (skip-ack path).
+	res := `{"type":"result","call_id":"call-9","service_id":"workspace-res","payload":{"ok":true,"result":{"output":"hi","exit_code":0},"role":"user"}}`
+	c.arp.handleResult([]byte(res))
+	// 1) the waiting invoke tool is released with ack semantics (success)
 	select {
-	case f := <-ch:
-		if f.Event != "tool-progress" || f.Seq != 0 {
-			t.Fatalf("unexpected frame: %+v", f)
-		}
-		if f.Params["call_id"] != "call-1" || f.Params["percent"] != 42 || f.Params["message"] != "halfway" {
-			t.Fatalf("unexpected params: %+v", f.Params)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("no tool-progress frame")
+	case v := <-c.arp.verdict["call-9"]:
+		// channel is deleted after release; this branch should not fire
+		t.Fatalf("verdict channel should have been consumed and removed: %+v", v)
+	default:
 	}
-}
-
-func storeInvocation(callID, agentID string) store.Invocation {
-	return store.Invocation{CallID: callID, AgentID: agentID, ServiceID: "workspace-res",
-		ResourceType: "workspace", ResourceID: "ws-1", Method: "exec", Args: []byte(`{}`), Status: "accepted"}
+	// 2) invocation terminal state: done, result stored
+	inv, err := db.GetInvocation(ctx, "call-9")
+	if err != nil || inv.Status != "done" {
+		t.Fatalf("invocation: %+v %v", inv, err)
+	}
+	// 3) the delivered inbox message is an event (not a separate kind=result)
+	if len(q.msgs) != 1 || q.msgs[0].Kind != "event" {
+		t.Fatalf("published messages: %+v", q.msgs)
+	}
+	var body map[string]any
+	_ = json.Unmarshal(q.msgs[0].Body, &body)
+	if body["event_type"] != "result" || body["call_id"] != "call-9" || body["ok"] != true {
+		t.Fatalf("event body: %+v", body)
+	}
+	if body["resource_type"] != "workspace" || body["resource_id"] != "ws-1" || body["service_id"] != "workspace-res" {
+		t.Fatalf("built-in fields missing: %+v", body)
+	}
+	// 4) tool-result status classification: ack ok, errors error
+	if toolResultStatus(`{"call_id":"c","accepted":true}`) != "ok" {
+		t.Fatal("accepted ack must be ok")
+	}
+	if toolResultStatus(`{"call_id":"c","ok":false,"error":{"code":"forbidden","message":"no"}}`) != "error" {
+		t.Fatal("error JSON must be error")
+	}
+	if toolResultStatus("todo rejected: bad") != "error" || toolResultStatus("unknown tool x") != "error" {
+		t.Fatal("rejected/unknown must be error")
+	}
+	if toolResultStatus(`{"todos":[],"count":0}`) != "ok" {
+		t.Fatal("normal native result must be ok")
+	}
 }
